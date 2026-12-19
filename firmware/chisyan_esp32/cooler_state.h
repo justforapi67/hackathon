@@ -21,8 +21,12 @@ static const char* const CHISYAN_AP_IP_STR   = "192.168.4.1";
 #define PIN_BUZZER       -1     // Not used
 #define LCD_I2C_ADDR     0x27   // Change to 0x3F if your I2C LCD backpack uses 0x3F
 
-// Set true for optocoupler relay modules that trigger on LOW
-#define RELAY_ACTIVE_LOW true
+// Relay drive mode:
+//   0 = ACTIVE_LOW_DIGITAL_UNPLUG (DEFAULT for 5V optocoupler relay modules on 3.3V ESP32:
+//       ON = OUTPUT LOW, OFF = High-Z INPUT so 5V rail cannot keep relay stuck ON!)
+//   1 = ACTIVE_LOW_PUSH_PULL (ON = OUTPUT LOW, OFF = OUTPUT HIGH 3.3V)
+//   2 = ACTIVE_HIGH (ON = OUTPUT HIGH 3.3V, OFF = OUTPUT LOW 0V)
+#define RELAY_DRIVE_MODE 0
 
 // Timing constants
 #define DHT_TYPE               DHT11
@@ -36,12 +40,12 @@ static const char* const CHISYAN_AP_IP_STR   = "192.168.4.1";
 #define HISTORY_CAPACITY       90
 #define MAX_DRY_CYCLES         2
 #define PUMP_STOP_MOISTURE_PCT 70    // Stop pump when moisture > 70%
-#define NVS_CONFIG_VERSION     2     // Bump to migrate old NVS defaults cleanly
+#define NVS_CONFIG_VERSION     3     // Bump to migrate old NVS defaults cleanly
 
 // Factory defaults & validation bounds (matches API_CONTRACT.md)
 struct CoolerConfig {
   int foamDryRaw          = 3250; // 0..4095
-  int foamWetRaw          = 1500; // 0..4095 (~96% when fully wet; |dry - wet| >= 100)
+  int foamWetRaw          = 1750; // 0..4095 (>=95% when fully wet; |dry - wet| >= 100)
   int foamTriggerPct      = 30;   // 15..85 (pump ON when moisture < 30%)
   int mistRhCutoffPct     = 86;   // 60..95
   int highTempCeilingC    = 28;   // 15..45

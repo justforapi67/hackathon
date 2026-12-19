@@ -9,7 +9,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   moistureLowPct: 30,
   mistRhCutoffPct: 86,
   foamDryRaw: 3250,
-  foamWetRaw: 1500,
+  foamWetRaw: 1750,
   pumpMaxRunSec: 11,
   pumpSoakCooldownSec: 30,
   mistOnSec: 20,

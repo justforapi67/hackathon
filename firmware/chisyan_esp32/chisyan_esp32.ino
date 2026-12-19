@@ -106,25 +106,41 @@ static void writeLcdIfChanged(const char* line1, const char* line2) {
 }
 
 void writeRelayPin(uint8_t pin, bool on) {
-  if (RELAY_ACTIVE_LOW) {
-    digitalWrite(pin, on ? LOW : HIGH);
+#if RELAY_DRIVE_MODE == 0
+  // Active-LOW "digital unplug":
+  //   OFF -> High-Z INPUT (electrically disconnects pin so 5V relay rail cannot leak current)
+  //   ON  -> OUTPUT LOW (0V sinks optocoupler current to energize relay)
+  if (on) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
   } else {
-    digitalWrite(pin, on ? HIGH : LOW);
+    pinMode(pin, INPUT);
   }
+#elif RELAY_DRIVE_MODE == 1
+  // Active-LOW push-pull
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, on ? LOW : HIGH);
+#else
+  // Active-HIGH push-pull
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, on ? HIGH : LOW);
+#endif
 }
 
-// Always turn OFF immediately for safety; stagger turn-ON by 500 ms to protect 5V rail.
+// Always enforce OFF immediately (even if already marked false); stagger turn-ON by 500 ms.
 void setRelay(bool targetPump, bool targetMist) {
   if (rt.tankLockout) {
     targetPump = false;
     targetMist = false;
   }
 
-  if (!targetPump && rt.pumpOn) {
+  if (!targetPump) {
+    if (rt.pumpOn) Serial.printf("[RELAY] PUMP (GPIO%d) -> OFF\n", PIN_RELAY_PUMP);
     writeRelayPin(PIN_RELAY_PUMP, false);
     rt.pumpOn = false;
   }
-  if (!targetMist && rt.mistOn) {
+  if (!targetMist) {
+    if (rt.mistOn) Serial.printf("[RELAY] MIST (GPIO%d) -> OFF\n", PIN_RELAY_MIST);
     writeRelayPin(PIN_RELAY_MIST, false);
     rt.mistOn = false;
   }
@@ -135,6 +151,7 @@ void setRelay(bool targetPump, bool targetMist) {
       writeRelayPin(PIN_RELAY_PUMP, true);
       rt.pumpOn = true;
       rt.lastRelayOnMs = now;
+      Serial.printf("[RELAY] PUMP (GPIO%d) -> ON\n", PIN_RELAY_PUMP);
       now = millis();
     }
   }
@@ -143,6 +160,7 @@ void setRelay(bool targetPump, bool targetMist) {
       writeRelayPin(PIN_RELAY_MIST, true);
       rt.mistOn = true;
       rt.lastRelayOnMs = now;
+      Serial.printf("[RELAY] MIST (GPIO%d) -> ON\n", PIN_RELAY_MIST);
     }
   }
 }
@@ -176,7 +194,7 @@ void loadConfigFromNvs() {
   cfg.foamWetRaw          = constrain(cfg.foamWetRaw, 0, 4095);
   if (abs(cfg.foamDryRaw - cfg.foamWetRaw) < 100) {
     cfg.foamDryRaw = 3250;
-    cfg.foamWetRaw = 1500;
+    cfg.foamWetRaw = 1750;
   }
   cfg.foamTriggerPct      = constrain(cfg.foamTriggerPct, 15, 85);
   cfg.mistRhCutoffPct     = constrain(cfg.mistRhCutoffPct, 60, 95);
@@ -230,7 +248,9 @@ void readMoistureProbe() {
                 static_cast<float>(cfg.foamDryRaw - cfg.foamWetRaw);
     rt.foamMoisturePct = constrain(static_cast<int>(roundf(pct)), 0, 100);
   }
-  Serial.printf("[MOIST] GPIO%d: raw=%d (%d%%)\n", PIN_MOIST_ADC, rt.foamRawAdc, rt.foamMoisturePct);
+  Serial.printf("[MOIST] GPIO%d: raw=%d -> %d%% (dry=%d, wet=%d)\n",
+                PIN_MOIST_ADC, rt.foamRawAdc, rt.foamMoisturePct,
+                cfg.foamDryRaw, cfg.foamWetRaw);
 }
 
 static unsigned long lastDhtRetryMs = 0;
@@ -1002,11 +1022,9 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_MOIST_ADC, ADC_11db);
 
-  // Pre-set inactive relay level BEFORE pinMode(OUTPUT) to prevent active-LOW boot click
+  // Ensure both relays start physically OFF (High-Z digital unplug in mode 0)
   writeRelayPin(PIN_RELAY_PUMP, false);
   writeRelayPin(PIN_RELAY_MIST, false);
-  pinMode(PIN_RELAY_PUMP, OUTPUT);
-  pinMode(PIN_RELAY_MIST, OUTPUT);
 
   pinMode(PIN_LED_GREEN, OUTPUT);
   pinMode(PIN_LED_YELLOW, OUTPUT);
@@ -1020,6 +1038,9 @@ void setup() {
   Serial.printf("CHISYAN 2.0 BootID=%s AccessPIN=%s\n", rt.bootId, rt.accessPin);
   Serial.printf("Pins: DHT_IN=GPIO%d DHT_OUT=GPIO%d MOIST=GPIO%d PUMP=GPIO%d MIST=GPIO%d\n",
                 PIN_DHT_IN, PIN_DHT_OUT, PIN_MOIST_ADC, PIN_RELAY_PUMP, PIN_RELAY_MIST);
+  Serial.printf("Config(v%d): dryRaw=%d wetRaw=%d pumpOn<%d%% pumpOff>%d%% relayMode=%d\n",
+                NVS_CONFIG_VERSION, cfg.foamDryRaw, cfg.foamWetRaw,
+                cfg.foamTriggerPct, PUMP_STOP_MOISTURE_PCT, RELAY_DRIVE_MODE);
 
   Wire.begin(21, 22);
   lcd.init();
