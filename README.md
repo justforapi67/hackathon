@@ -28,8 +28,11 @@ chisyan-app/
 │       ├── components/           # Sidebar, header, sensor cards, Chart.js, alerts
 │       └── pages/                # All 10 pages (Dashboard -> Settings)
 ├── firmware/chisyan_esp32/
-│   ├── chisyan_esp32.ino         # Arduino ESP32 firmware (API_CONTRACT.md pins)
-│   └── secrets.example.h         # Copy to secrets.h (gitignored)
+│   ├── chisyan_esp32.ino         # Dual-mode ESP32 firmware (SoftAP + optional Node.js sync)
+│   ├── cooler_state.h            # Shared state, config bounds, and GPIO map
+│   ├── web_server.h              # SoftAP HTTP REST API + captive portal DNS server
+│   ├── web_ui.h                  # Gzipped offline bilingual dashboard in PROGMEM
+│   └── secrets.example.h         # Optional: copy to secrets.h for Wi-Fi + Node.js sync
 └── scripts/
     └── simulate_esp32.js         # Optional CLI test sender (tagged source:"simulated")
 ```
@@ -39,11 +42,12 @@ chisyan-app/
 ## How the ESP32 Communicates With the Website
 
 ```text
+[Phone / Laptop] ──► SoftAP "CHISYAN-Cooler" (http://192.168.4.1, offline captive portal)
+                             ▲
+                             │ (always active)
 [ESP32 + DHT11×2 + Moisture + LCD]
-        │  HTTP/HTTPS POST /api/esp32/ingest
-        │  Header: X-Device-Key: <DEVICE_API_KEY>
-        │  (every 5s over Wi-Fi / hotspot)
-        ▼
+                             │ (optional when ENABLE_CLOUD_SYNC=true in secrets.h)
+                             ▼  HTTP/HTTPS POST /api/esp32/ingest (every 5s)
 [Node.js + Express Backend]  ◄────►  [SQLite Database: data/chisyan.sqlite]
         │                             (persistent 1h / 6h / 24h / 7d history,
         │  REST API + Bearer PIN       settings, alert log, command queue)
@@ -97,11 +101,12 @@ chisyan-app/
    - `DHT sensor library` (Adafruit) + `Adafruit Unified Sensor`
    - `LiquidCrystal I2C`
    - `ArduinoJson` (v7)
-3. Copy `firmware/chisyan_esp32/secrets.example.h` → `firmware/chisyan_esp32/secrets.h`.
-4. Fill in:
-   - `WIFI_SSID` & `WIFI_PASSWORD` (same Wi-Fi or phone hotspot as your laptop, or any internet Wi-Fi if hosted online)
-   - `SERVER_INGEST_URL` (e.g. `http://192.168.1.50:8080/api/esp32/ingest`)
-   - `DEVICE_API_KEY` (exact match with server `.env`)
+3. **Offline SoftAP mode works immediately with no `secrets.h`:**
+   - Upload `firmware/chisyan_esp32/chisyan_esp32.ino` directly.
+   - Connect your phone to Wi-Fi **`CHISYAN-Cooler`**, open **`http://192.168.4.1`** (or wait for the captive portal popup), and enter the 4-digit PIN shown on LCD Screen C.
+4. **(Optional) Enable Node.js + SQLite sync (`WIFI_AP_STA`):**
+   - Copy `firmware/chisyan_esp32/secrets.example.h` → `firmware/chisyan_esp32/secrets.h`.
+   - Set `#define ENABLE_CLOUD_SYNC true` and fill in `WIFI_SSID`, `WIFI_PASSWORD`, `SERVER_INGEST_URL`, and `DEVICE_API_KEY` (matching `.env`).
 5. Verify `RELAY_ACTIVE_LOW` (`true` for standard optocoupler relay modules) and `LCD_I2C_ADDR` (`0x27` or `0x3F`).
 6. Upload `firmware/chisyan_esp32/chisyan_esp32.ino` to your ESP32.
 

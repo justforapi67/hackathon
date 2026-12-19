@@ -1,14 +1,24 @@
 /*
- * CHISYAN 2.0 — ESP32 Firmware for Full-Stack Node.js + SQLite Backend
+ * CHISYAN 2.0 (चिस्यान २.०) — Dual-Mode ESP32 Firmware
  *
- * Hardware pin mapping matches API_CONTRACT.md:
+ * Modes:
+ *   1. Offline SoftAP (ALWAYS ON):
+ *      - SSID: CHISYAN-Cooler (open AP, captive portal DNS on UDP 53)
+ *      - URL:  http://192.168.4.1 (serves gzipped bilingual dashboard from web_ui.h)
+ *      - Auth: 4-digit random per-boot PIN displayed on 16x2 LCD Screen C
+ *   2. Optional Wi-Fi STA + Node.js SQLite Sync:
+ *      - Copy secrets.example.h -> secrets.h and set ENABLE_CLOUD_SYNC true
+ *      - Runs WIFI_AP_STA, posts telemetry every 5s to SERVER_INGEST_URL,
+ *        and syncs settings/commands from the Node.js backend.
+ *
+ * Hardware GPIO Mapping (matches API_CONTRACT.md):
  *   - 16x2 I2C LCD (0x27 or 0x3F): SDA GPIO 21, SCL GPIO 22
  *   - Inside DHT11:                GPIO 4
  *   - Outside DHT11:               GPIO 16
  *   - Moisture Analog (ADC1):      GPIO 32
  *   - Moisture Pulsed VCC:         GPIO 27
  *   - Relay Ch 1 (Water Pump):     GPIO 5
- *   - Relay Ch 2 (Mist x2):        GPIO 18
+ *   - Relay Ch 2 (Mist x2):        GPIO 23 (D23)
  *   - LEDs (Green/Yellow/Red):     GPIO 25 / 26 / 33
  *   - Active Buzzer:               GPIO 19
  *
@@ -16,12 +26,8 @@
  *   - DHT sensor library (Adafruit) + Adafruit Unified Sensor
  *   - LiquidCrystal I2C (Frank de Brabander or compatible)
  *   - ArduinoJson (v7)
- *   - Built-in ESP32 libraries: WiFi, HTTPClient, Preferences, Wire
- *
- * Setup:
- *   1. Copy secrets.example.h to secrets.h and fill in Wi-Fi + server URL + DEVICE_API_KEY.
- *   2. Flash to ESP32 via Arduino IDE (Board: ESP32 Dev Module).
- *   3. Read the 4-digit random PIN from LCD Screen C and unlock the web app.
+ *   - Built-in ESP32 Core libraries: WiFi, WebServer, DNSServer, HTTPClient,
+ *     WiFiClientSecure, Preferences, Wire
  */
 
 #include <Arduino.h>
@@ -33,91 +39,71 @@
 #include <LiquidCrystal_I2C.h>
 #include <DHT.h>
 #include <ArduinoJson.h>
-#include "secrets.h"
 
-// Pin definitions (exact match to API_CONTRACT.md)
-#define PIN_DHT_IN       4
-#define PIN_DHT_OUT      16
-#define PIN_MOIST_ADC    32
-#define PIN_MOIST_VCC    27
-#define PIN_RELAY_PUMP   5
-#define PIN_RELAY_MIST   18
-#define PIN_LED_GREEN    25
-#define PIN_LED_YELLOW   26
-#define PIN_LED_RED      33
-#define PIN_BUZZER       19
-#define LCD_I2C_ADDR     0x27   // Change to 0x3F if your LCD backpack uses 0x3F
+#if defined(__has_include) && __has_include("secrets.h")
+  #include "secrets.h"
+#endif
 
-// Set to true if your relay board is active-LOW (common for optocoupler relay modules)
-#define RELAY_ACTIVE_LOW true
+#ifndef ENABLE_CLOUD_SYNC
+  #define ENABLE_CLOUD_SYNC false
+#endif
+#ifndef WIFI_SSID
+  #define WIFI_SSID ""
+#endif
+#ifndef WIFI_PASSWORD
+  #define WIFI_PASSWORD ""
+#endif
+#ifndef SERVER_INGEST_URL
+  #define SERVER_INGEST_URL ""
+#endif
+#ifndef DEVICE_API_KEY
+  #define DEVICE_API_KEY ""
+#endif
+#ifndef DEVICE_ID
+  #define DEVICE_ID "CHISYAN-2.0"
+#endif
 
-#define DHT_TYPE         DHT11
-#define INGEST_INTERVAL_MS 5000UL
-#define PROBE_INTERVAL_MS  15000UL
-#define LCD_CYCLE_MS       3000UL
-#define RELAY_STAGGER_MS   500UL
+#include "cooler_state.h"
+#include "web_server.h"
 
 DHT dhtIn(PIN_DHT_IN, DHT_TYPE);
 DHT dhtOut(PIN_DHT_OUT, DHT_TYPE);
 LiquidCrystal_I2C lcd(LCD_I2C_ADDR, 16, 2);
 Preferences prefs;
 
-// Configurable parameters (synced with server Settings & persisted in NVS)
-struct Config {
-  int foamDryRaw = 3250;
-  int foamWetRaw = 1250;
-  int moistureLowPct = 45;
-  int mistRhCutoffPct = 86;
-  float tempHighC = 28.0f;
-  int pumpMaxRunSec = 11;
-  int pumpSoakCooldownSec = 30;
-  int mistOnSec = 20;
-  int mistOffSec = 40;
-} cfg;
+CoolerConfig cfg;
+CoolerRuntime rt;
 
-// Runtime identity & auth
-char bootId[9];
-char accessPin[5];
+static char lastWrittenLcd1[17] = {0};
+static char lastWrittenLcd2[17] = {0};
+static unsigned long lastIngestMs = 0;
+static unsigned long lastCloudFailMs = 0;
+static unsigned long lastWifiReconnectMs = 0;
 
-// Sensor telemetry
-float inTemp = NAN, inHum = NAN;
-float outTemp = NAN, outHum = NAN;
-int inNanStreak = 0, outNanStreak = 0;
-bool inFault = true, outFault = true;
-int foamRawAdc = 0;
-int foamMoisturePct = 0;
+static inline float round1f(float v) {
+  return roundf(v * 10.0f) / 10.0f;
+}
 
-// Actuator & safety state
-bool isManualMode = false;
-bool manualPump = false, manualMist = false;
-bool pumpOn = false, mistOn = false;
-String pumpState = "IDLE";
-String mistState = "OFF";
-bool tankLockout = false;
-bool buzzerMuted = false;
-int dryCycleCount = 0;
-int pumpStartMoisture = 0;
+static void pad16(const char* src, char out[17]) {
+  size_t len = src ? strlen(src) : 0;
+  for (int i = 0; i < 16; i++) {
+    out[i] = (i < static_cast<int>(len)) ? src[i] : ' ';
+  }
+  out[16] = '\0';
+}
 
-unsigned long pumpStateMs = 0;
-unsigned long mistStateMs = 0;
-bool demoMistActive = false;
-unsigned long demoMistStartMs = 0;
-unsigned long demoMistDurMs = 0;
-bool pulsePumpActive = false;
-unsigned long pulsePumpStartMs = 0;
-unsigned long pulsePumpDurMs = 0;
-bool buzzerChirpActive = false;
-unsigned long buzzerChirpStartMs = 0;
-unsigned long lastProbeMs = 0;
-unsigned long lastIngestMs = 0;
-unsigned long lastLcdFlipMs = 0;
-unsigned long lastRelayOnMs = 0;
-unsigned long lastWifiReconnectMs = 0;
-int lcdScreenIdx = 0;
-
-String currentLcdLine1 = "CHISYAN 2.0     ";
-String currentLcdLine2 = "Booting...      ";
-String currentLcdScreen = "A";
+static void writeLcdIfChanged(const char* line1, const char* line2) {
+  if (strncmp(lastWrittenLcd1, line1, 16) != 0) {
+    lcd.setCursor(0, 0);
+    lcd.print(line1);
+    strlcpy(lastWrittenLcd1, line1, sizeof(lastWrittenLcd1));
+  }
+  if (strncmp(lastWrittenLcd2, line2, 16) != 0) {
+    lcd.setCursor(0, 1);
+    lcd.print(line2);
+    strlcpy(lastWrittenLcd2, line2, sizeof(lastWrittenLcd2));
+  }
+}
 
 void writeRelayPin(uint8_t pin, bool on) {
   if (RELAY_ACTIVE_LOW) {
@@ -127,55 +113,80 @@ void writeRelayPin(uint8_t pin, bool on) {
   }
 }
 
+// Always turn OFF immediately for safety; stagger turn-ON by 500 ms to protect 5V rail.
 void setRelay(bool targetPump, bool targetMist) {
-  if (tankLockout) {
+  if (rt.tankLockout) {
     targetPump = false;
     targetMist = false;
   }
-  unsigned long now = millis();
-  if (targetPump && !pumpOn) {
-    if (now - lastRelayOnMs < RELAY_STAGGER_MS) return;
-    writeRelayPin(PIN_RELAY_PUMP, true);
-    pumpOn = true;
-    lastRelayOnMs = now;
-  } else if (!targetPump && pumpOn) {
+
+  if (!targetPump && rt.pumpOn) {
     writeRelayPin(PIN_RELAY_PUMP, false);
-    pumpOn = false;
+    rt.pumpOn = false;
   }
-
-  now = millis();
-  if (targetMist && !mistOn) {
-    if (now - lastRelayOnMs < RELAY_STAGGER_MS) return;
-    writeRelayPin(PIN_RELAY_MIST, true);
-    mistOn = true;
-    lastRelayOnMs = now;
-  } else if (!targetMist && mistOn) {
+  if (!targetMist && rt.mistOn) {
     writeRelayPin(PIN_RELAY_MIST, false);
-    mistOn = false;
+    rt.mistOn = false;
+  }
+
+  unsigned long now = millis();
+  if (targetPump && !rt.pumpOn) {
+    if (now - rt.lastRelayOnMs >= RELAY_STAGGER_MS) {
+      writeRelayPin(PIN_RELAY_PUMP, true);
+      rt.pumpOn = true;
+      rt.lastRelayOnMs = now;
+      now = millis();
+    }
+  }
+  if (targetMist && !rt.mistOn) {
+    if (now - rt.lastRelayOnMs >= RELAY_STAGGER_MS) {
+      writeRelayPin(PIN_RELAY_MIST, true);
+      rt.mistOn = true;
+      rt.lastRelayOnMs = now;
+    }
   }
 }
 
-void loadConfig() {
-  prefs.begin("chisyan", true);
-  cfg.foamDryRaw = prefs.getInt("dryRaw", cfg.foamDryRaw);
-  cfg.foamWetRaw = prefs.getInt("wetRaw", cfg.foamWetRaw);
-  cfg.moistureLowPct = prefs.getInt("moistLow", cfg.moistureLowPct);
-  cfg.mistRhCutoffPct = prefs.getInt("rhCut", cfg.mistRhCutoffPct);
-  cfg.tempHighC = prefs.getFloat("tempHigh", cfg.tempHighC);
-  cfg.pumpMaxRunSec = prefs.getInt("pRun", cfg.pumpMaxRunSec);
-  cfg.pumpSoakCooldownSec = prefs.getInt("pSoak", cfg.pumpSoakCooldownSec);
-  cfg.mistOnSec = prefs.getInt("mOn", cfg.mistOnSec);
-  cfg.mistOffSec = prefs.getInt("mOff", cfg.mistOffSec);
-  prefs.end();
+void resetConfigDefaults() {
+  cfg = CoolerConfig{};
 }
 
-void saveConfig() {
+void loadConfigFromNvs() {
+  prefs.begin("chisyan", true);
+  cfg.foamDryRaw          = prefs.getInt("dryRaw", cfg.foamDryRaw);
+  cfg.foamWetRaw          = prefs.getInt("wetRaw", cfg.foamWetRaw);
+  cfg.foamTriggerPct      = prefs.getInt("moistLow", cfg.foamTriggerPct);
+  cfg.mistRhCutoffPct     = prefs.getInt("rhCut", cfg.mistRhCutoffPct);
+  cfg.highTempCeilingC    = prefs.getInt("tempHigh", cfg.highTempCeilingC);
+  cfg.pumpMaxRunSec       = prefs.getInt("pRun", cfg.pumpMaxRunSec);
+  cfg.pumpSoakCooldownSec = prefs.getInt("pSoak", cfg.pumpSoakCooldownSec);
+  cfg.mistOnSec           = prefs.getInt("mOn", cfg.mistOnSec);
+  cfg.mistOffSec          = prefs.getInt("mOff", cfg.mistOffSec);
+  prefs.end();
+
+  // Guard against corrupted NVS values
+  cfg.foamDryRaw          = constrain(cfg.foamDryRaw, 0, 4095);
+  cfg.foamWetRaw          = constrain(cfg.foamWetRaw, 0, 4095);
+  if (abs(cfg.foamDryRaw - cfg.foamWetRaw) < 100) {
+    cfg.foamDryRaw = 3250;
+    cfg.foamWetRaw = 1250;
+  }
+  cfg.foamTriggerPct      = constrain(cfg.foamTriggerPct, 15, 85);
+  cfg.mistRhCutoffPct     = constrain(cfg.mistRhCutoffPct, 60, 95);
+  cfg.highTempCeilingC    = constrain(cfg.highTempCeilingC, 15, 45);
+  cfg.pumpMaxRunSec       = constrain(cfg.pumpMaxRunSec, 3, 20);
+  cfg.pumpSoakCooldownSec = constrain(cfg.pumpSoakCooldownSec, 10, 120);
+  cfg.mistOnSec           = constrain(cfg.mistOnSec, 5, 60);
+  cfg.mistOffSec          = constrain(cfg.mistOffSec, 10, 180);
+}
+
+void saveConfigToNvs() {
   prefs.begin("chisyan", false);
   prefs.putInt("dryRaw", cfg.foamDryRaw);
   prefs.putInt("wetRaw", cfg.foamWetRaw);
-  prefs.putInt("moistLow", cfg.moistureLowPct);
+  prefs.putInt("moistLow", cfg.foamTriggerPct);
   prefs.putInt("rhCut", cfg.mistRhCutoffPct);
-  prefs.putFloat("tempHigh", cfg.tempHighC);
+  prefs.putInt("tempHigh", cfg.highTempCeilingC);
   prefs.putInt("pRun", cfg.pumpMaxRunSec);
   prefs.putInt("pSoak", cfg.pumpSoakCooldownSec);
   prefs.putInt("mOn", cfg.mistOnSec);
@@ -185,13 +196,17 @@ void saveConfig() {
 
 void generateBootIdentity() {
   uint32_t id = esp_random();
-  snprintf(bootId, sizeof(bootId), "%08x", id);
-  uint32_t pinNum = 1000 + (esp_random() % 9000);
-  snprintf(accessPin, sizeof(accessPin), "%04u", pinNum);
+  snprintf(rt.bootId, sizeof(rt.bootId), "%08lx", static_cast<unsigned long>(id));
+  uint32_t pinNum = 1000UL + (esp_random() % 9000UL);
+  snprintf(rt.accessPin, sizeof(rt.accessPin), "%04lu", static_cast<unsigned long>(pinNum));
 }
 
 void readMoistureProbe() {
-  // Pulse VCC briefly to reduce electrochemical corrosion of the probe.
+  unsigned long now = millis();
+  rt.probeActive = true;
+  rt.probePulseEndMs = now + 700UL;
+
+  // Power probe briefly to minimize electrochemical corrosion
   digitalWrite(PIN_MOIST_VCC, HIGH);
   delay(80);
   long sum = 0;
@@ -201,141 +216,180 @@ void readMoistureProbe() {
   }
   digitalWrite(PIN_MOIST_VCC, LOW);
 
-  foamRawAdc = (int)(sum / 6);
+  rt.foamRawAdc = static_cast<int>(sum / 6);
   if (abs(cfg.foamDryRaw - cfg.foamWetRaw) >= 100) {
-    float pct = 100.0f * (float)(cfg.foamDryRaw - foamRawAdc) / (float)(cfg.foamDryRaw - cfg.foamWetRaw);
-    foamMoisturePct = constrain((int)roundf(pct), 0, 100);
+    float pct = 100.0f * static_cast<float>(cfg.foamDryRaw - rt.foamRawAdc) /
+                static_cast<float>(cfg.foamDryRaw - cfg.foamWetRaw);
+    rt.foamMoisturePct = constrain(static_cast<int>(roundf(pct)), 0, 100);
   }
 }
 
 void readDhtSensors() {
   float ti = dhtIn.readTemperature();
   float hi = dhtIn.readHumidity();
-  if (isnan(ti) || isnan(hi) || ti < -20 || ti > 80 || hi < 0 || hi > 100) {
-    inNanStreak++;
-    if (inNanStreak >= 3) inFault = true;
+  if (isnan(ti) || isnan(hi) || ti < -20.0f || ti > 80.0f || hi < 0.0f || hi > 100.0f) {
+    rt.inNanStreak++;
+    if (rt.inNanStreak >= 3) rt.inFault = true;
   } else {
-    inTemp = ti;
-    inHum = hi;
-    inNanStreak = 0;
-    inFault = false;
+    rt.inTemp = ti;
+    rt.inHum = hi;
+    rt.inNanStreak = 0;
+    rt.inFault = false;
   }
 
   float to = dhtOut.readTemperature();
   float ho = dhtOut.readHumidity();
-  if (isnan(to) || isnan(ho) || to < -20 || to > 80 || ho < 0 || ho > 100) {
-    outNanStreak++;
-    if (outNanStreak >= 3) outFault = true;
+  if (isnan(to) || isnan(ho) || to < -20.0f || to > 80.0f || ho < 0.0f || ho > 100.0f) {
+    rt.outNanStreak++;
+    if (rt.outNanStreak >= 3) rt.outFault = true;
   } else {
-    outTemp = to;
-    outHum = ho;
-    outNanStreak = 0;
-    outFault = false;
+    rt.outTemp = to;
+    rt.outHum = ho;
+    rt.outNanStreak = 0;
+    rt.outFault = false;
   }
+}
+
+static void triggerTankLockout(unsigned long now) {
+  rt.tankLockout = true;
+  rt.pulsePumpActive = false;
+  rt.demoMistActive = false;
+  rt.manualPump = false;
+  rt.manualMist = false;
+  rt.buzzerMuted = false;
+  rt.lockoutBuzzerStartMs = now;
+  strlcpy(rt.pumpState, "LOCKED", sizeof(rt.pumpState));
+  strlcpy(rt.mistState, "LOCKED", sizeof(rt.mistState));
+  setRelay(false, false);
+}
+
+static void finishPumpCycleAndEvaluate(unsigned long now) {
+  readMoistureProbe();
+  if (rt.pumpStartMoisture < 80 && (rt.foamMoisturePct - rt.pumpStartMoisture) < 3) {
+    rt.dryCycleCount++;
+  } else {
+    rt.dryCycleCount = 0;
+  }
+  if (rt.dryCycleCount >= MAX_DRY_CYCLES) {
+    triggerTankLockout(now);
+    return;
+  }
+  strlcpy(rt.pumpState, "SOAK_COOLDOWN", sizeof(rt.pumpState));
+  rt.pumpStateMs = now;
 }
 
 void updateControlLogic() {
   unsigned long now = millis();
-  bool targetPump = false;
-  bool targetMist = false;
+  if (rt.probeActive && static_cast<long>(now - rt.probePulseEndMs) >= 0) {
+    rt.probeActive = false;
+  }
 
-  if (tankLockout) {
-    pumpState = "LOCKED";
-    mistState = "LOCKED";
+  if (rt.tankLockout) {
+    strlcpy(rt.pumpState, "LOCKED", sizeof(rt.pumpState));
+    strlcpy(rt.mistState, "LOCKED", sizeof(rt.mistState));
     setRelay(false, false);
     return;
   }
 
-  // Pump logic with max-runtime cap, soak cooldown, and dry-cycle empty-tank lockout
-  if (pulsePumpActive) {
-    if (now - pulsePumpStartMs < pulsePumpDurMs) {
+  bool targetPump = false;
+  bool targetMist = false;
+
+  // --- Pump safety & automation state machine ---
+  if (rt.pulsePumpActive) {
+    if (now - rt.pulsePumpStartMs < rt.pulsePumpDurMs) {
       targetPump = true;
-      pumpState = "PUMPING";
+      strlcpy(rt.pumpState, "PUMPING", sizeof(rt.pumpState));
     } else {
-      pulsePumpActive = false;
-      pumpState = "SOAK_COOLDOWN";
-      pumpStateMs = now;
+      rt.pulsePumpActive = false;
+      finishPumpCycleAndEvaluate(now);
+      if (rt.tankLockout) return;
     }
-  } else if (isManualMode && manualPump) {
-    if (now - pumpStateMs > (unsigned long)cfg.pumpMaxRunSec * 1000UL) {
-      manualPump = false;
-      pumpState = "SOAK_COOLDOWN";
-      pumpStateMs = now;
+  } else if (rt.isManualMode) {
+    if (rt.manualPump) {
+      unsigned long maxRunMs = static_cast<unsigned long>(cfg.pumpMaxRunSec) * 1000UL;
+      if (now - rt.pumpStateMs >= maxRunMs) {
+        rt.manualPump = false;
+        finishPumpCycleAndEvaluate(now);
+        if (rt.tankLockout) return;
+      } else {
+        targetPump = true;
+        strlcpy(rt.pumpState, "MANUAL_ON", sizeof(rt.pumpState));
+      }
+    } else if (strcmp(rt.pumpState, "SOAK_COOLDOWN") == 0) {
+      unsigned long soakMs = static_cast<unsigned long>(cfg.pumpSoakCooldownSec) * 1000UL;
+      if (now - rt.pumpStateMs >= soakMs) {
+        strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
+      }
     } else {
-      targetPump = true;
-      pumpState = "MANUAL_ON";
+      strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
     }
-  } else if (!isManualMode) {
-    if (pumpState == "PUMPING") {
-      if (now - pumpStateMs >= (unsigned long)cfg.pumpMaxRunSec * 1000UL || foamMoisturePct >= cfg.moistureLowPct + 15) {
-        pumpState = "SOAK_COOLDOWN";
-        pumpStateMs = now;
-        readMoistureProbe();
-        if (foamMoisturePct - pumpStartMoisture < 3) dryCycleCount++;
-        else dryCycleCount = 0;
-        if (dryCycleCount >= 2) {
-          tankLockout = true;
-          buzzerMuted = false;
-          pumpState = "LOCKED";
-          mistState = "LOCKED";
-          setRelay(false, false);
-          return;
-        }
+  } else {
+    // AUTO pump mode
+    if (strcmp(rt.pumpState, "PUMPING") == 0) {
+      unsigned long maxRunMs = static_cast<unsigned long>(cfg.pumpMaxRunSec) * 1000UL;
+      if ((now - rt.pumpStateMs >= maxRunMs) || (rt.foamMoisturePct >= cfg.foamTriggerPct + 15)) {
+        finishPumpCycleAndEvaluate(now);
+        if (rt.tankLockout) return;
       } else {
         targetPump = true;
       }
-    } else if (pumpState == "SOAK_COOLDOWN") {
-      if (now - pumpStateMs >= (unsigned long)cfg.pumpSoakCooldownSec * 1000UL) {
-        pumpState = "IDLE";
+    } else if (strcmp(rt.pumpState, "SOAK_COOLDOWN") == 0) {
+      unsigned long soakMs = static_cast<unsigned long>(cfg.pumpSoakCooldownSec) * 1000UL;
+      if (now - rt.pumpStateMs >= soakMs) {
+        strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
       }
-    } else if (foamMoisturePct < cfg.moistureLowPct) {
-      pumpStartMoisture = foamMoisturePct;
-      pumpState = "PUMPING";
-      pumpStateMs = now;
+    } else if (rt.foamMoisturePct < cfg.foamTriggerPct) {
+      rt.pumpStartMoisture = rt.foamMoisturePct;
+      strlcpy(rt.pumpState, "PUMPING", sizeof(rt.pumpState));
+      rt.pumpStateMs = now;
       targetPump = true;
     } else {
-      pumpState = "IDLE";
+      strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
     }
-  } else {
-    pumpState = "IDLE";
   }
 
-  // Mist logic with high outside RH cutoff
-  bool rhPaused = !outFault && outHum >= cfg.mistRhCutoffPct;
-  if (demoMistActive) {
-    if (now - demoMistStartMs < demoMistDurMs) {
+  // --- Mist state machine ---
+  bool rhPaused = !rt.outFault && (rt.outHum >= static_cast<float>(cfg.mistRhCutoffPct));
+  if (rt.demoMistActive) {
+    if (now - rt.demoMistStartMs < rt.demoMistDurMs) {
       targetMist = true;
-      mistState = "DEMO_BURST";
+      strlcpy(rt.mistState, "DEMO_BURST", sizeof(rt.mistState));
     } else {
-      demoMistActive = false;
+      rt.demoMistActive = false;
+      rt.mistStateMs = now;
     }
   }
-  if (!demoMistActive) {
-    if (isManualMode) {
-      targetMist = manualMist;
-      mistState = manualMist ? "MANUAL_ON" : "OFF";
+
+  if (!rt.demoMistActive) {
+    if (rt.isManualMode) {
+      targetMist = rt.manualMist;
+      strlcpy(rt.mistState, rt.manualMist ? "MANUAL_ON" : "OFF", sizeof(rt.mistState));
     } else if (rhPaused) {
       targetMist = false;
-      mistState = "RH_PAUSED";
+      strlcpy(rt.mistState, "RH_PAUSED", sizeof(rt.mistState));
     } else {
-      unsigned long onMs = (unsigned long)cfg.mistOnSec * 1000UL;
-      unsigned long offMs = (unsigned long)cfg.mistOffSec * 1000UL;
-      if (mistState == "DUTY_ON") {
-        if (now - mistStateMs >= onMs) {
-          mistState = "DUTY_OFF";
-          mistStateMs = now;
+      unsigned long onMs = static_cast<unsigned long>(cfg.mistOnSec) * 1000UL;
+      unsigned long offMs = static_cast<unsigned long>(cfg.mistOffSec) * 1000UL;
+      if (strcmp(rt.mistState, "DUTY_ON") == 0) {
+        if (now - rt.mistStateMs >= onMs) {
+          strlcpy(rt.mistState, "DUTY_OFF", sizeof(rt.mistState));
+          rt.mistStateMs = now;
           targetMist = false;
         } else {
           targetMist = true;
+        }
+      } else if (strcmp(rt.mistState, "DUTY_OFF") == 0) {
+        if (now - rt.mistStateMs >= offMs) {
+          strlcpy(rt.mistState, "DUTY_ON", sizeof(rt.mistState));
+          rt.mistStateMs = now;
+          targetMist = true;
+        } else {
+          targetMist = false;
         }
       } else {
-        if (now - mistStateMs >= offMs || mistState != "DUTY_OFF") {
-          mistState = "DUTY_ON";
-          mistStateMs = now;
-          targetMist = true;
-        } else {
-          targetMist = false;
-        }
+        strlcpy(rt.mistState, "DUTY_ON", sizeof(rt.mistState));
+        rt.mistStateMs = now;
+        targetMist = true;
       }
     }
   }
@@ -343,233 +397,546 @@ void updateControlLogic() {
   setRelay(targetPump, targetMist);
 }
 
-void updateLedsAndBuzzer() {
+void updateAlertsLedsLcd() {
   unsigned long now = millis();
-  bool anyError = tankLockout || inFault || outFault || (!inFault && inTemp > cfg.tempHighC);
+
+  bool mistRhPaused = !rt.outFault && (rt.outHum >= static_cast<float>(cfg.mistRhCutoffPct));
+  bool insideHighTemp = !rt.inFault && (rt.inTemp > static_cast<float>(cfg.highTempCeilingC));
+  bool insideCondensation = !rt.inFault && (rt.inHum > 95.0f);
+  bool anyError = rt.tankLockout || insideHighTemp || insideCondensation || rt.inFault || rt.outFault;
+
   bool fastBlink = ((now / 300UL) % 2) == 0;
   bool slowBlink = ((now / 750UL) % 2) == 0;
 
+  // LED states (mirror strings + physical GPIOs)
+  strlcpy(rt.ledGreen, anyError ? "OFF" : "SOLID", sizeof(rt.ledGreen));
   digitalWrite(PIN_LED_GREEN, anyError ? LOW : HIGH);
-  if (pumpOn || mistOn) digitalWrite(PIN_LED_YELLOW, HIGH);
-  else if (mistState == "RH_PAUSED" && !tankLockout) digitalWrite(PIN_LED_YELLOW, slowBlink ? HIGH : LOW);
-  else digitalWrite(PIN_LED_YELLOW, LOW);
 
+  if (rt.pumpOn || rt.mistOn) {
+    strlcpy(rt.ledYellow, "SOLID", sizeof(rt.ledYellow));
+    digitalWrite(PIN_LED_YELLOW, HIGH);
+  } else if (mistRhPaused && !rt.tankLockout) {
+    strlcpy(rt.ledYellow, "BLINK_SLOW", sizeof(rt.ledYellow));
+    digitalWrite(PIN_LED_YELLOW, slowBlink ? HIGH : LOW);
+  } else {
+    strlcpy(rt.ledYellow, "OFF", sizeof(rt.ledYellow));
+    digitalWrite(PIN_LED_YELLOW, LOW);
+  }
+
+  strlcpy(rt.ledRed, anyError ? "BLINK_FAST" : "OFF", sizeof(rt.ledRed));
   digitalWrite(PIN_LED_RED, anyError ? (fastBlink ? HIGH : LOW) : LOW);
 
-  if (buzzerChirpActive && (now - buzzerChirpStartMs >= 500UL)) {
-    buzzerChirpActive = false;
+  // Buzzer (60s auto-mute on lockout + 600ms test chirp)
+  if (rt.tankLockout && !rt.buzzerMuted) {
+    if (now - rt.lockoutBuzzerStartMs >= BUZZER_LOCKOUT_MUTE_MS) {
+      rt.buzzerMuted = true;
+    }
   }
-  bool buzz = buzzerChirpActive || (tankLockout && !buzzerMuted && fastBlink);
-  digitalWrite(PIN_BUZZER, buzz ? HIGH : LOW);
-}
+  if (rt.buzzerChirpActive && (now - rt.buzzerChirpStartMs >= BUZZER_CHIRP_MS)) {
+    rt.buzzerChirpActive = false;
+  }
+  rt.buzzerActive = rt.buzzerChirpActive || (rt.tankLockout && !rt.buzzerMuted);
+  bool buzzerDrive = rt.buzzerChirpActive || (rt.tankLockout && !rt.buzzerMuted && fastBlink);
+  digitalWrite(PIN_BUZZER, buzzerDrive ? HIGH : LOW);
 
-String pad16(const String &s) {
-  String out = s;
-  if (out.length() > 16) out = out.substring(0, 16);
-  while (out.length() < 16) out += ' ';
-  return out;
-}
-
-void updateLcd() {
-  unsigned long now = millis();
-  if (now - lastLcdFlipMs >= LCD_CYCLE_MS) {
-    lastLcdFlipMs = now;
-    lcdScreenIdx = (lcdScreenIdx + 1) % 3;
+  // LCD rotation (every 3s)
+  if (now - rt.lastLcdFlipMs >= LCD_CYCLE_MS) {
+    rt.lastLcdFlipMs = now;
+    rt.lcdScreenIdx = (rt.lcdScreenIdx + 1) % 3;
   }
 
-  if (tankLockout) {
-    currentLcdScreen = "ALERT";
-    currentLcdLine1 = pad16("! CHECK WATER !");
-    currentLcdLine2 = pad16("PUMP & MIST OFF");
-  } else if (lcdScreenIdx == 0) {
-    currentLcdScreen = "A";
-    String iS = inFault ? "--" : String((int)roundf(inTemp)) + "C";
-    String oS = outFault ? "--" : String((int)roundf(outTemp)) + "C";
-    String dS = (inFault || outFault) ? "--" : String((int)roundf(outTemp - inTemp)) + "C";
-    String rS = inFault ? "--" : String((int)roundf(inHum)) + "%";
-    currentLcdLine1 = pad16("In:" + iS + " Out:" + oS);
-    currentLcdLine2 = pad16("Drop:" + dS + " RH:" + rS);
-  } else if (lcdScreenIdx == 1) {
-    currentLcdScreen = "B";
-    currentLcdLine1 = pad16("Foam:" + String(foamMoisturePct) + "% M:" + (mistOn ? "ON" : "OFF"));
-    currentLcdLine2 = pad16(String("Pump:") + (pumpOn ? "ON " : "OFF") + " [OK]");
+  char raw1[17];
+  char raw2[17];
+  if (rt.tankLockout) {
+    strlcpy(rt.lcdScreen, "ALERT", sizeof(rt.lcdScreen));
+    snprintf(raw1, sizeof(raw1), "! CHECK WATER !");
+    snprintf(raw2, sizeof(raw2), "PUMP & MIST OFF");
+  } else if (rt.lcdScreenIdx == 1) {
+    if (rt.inFault || rt.outFault) {
+      strlcpy(rt.lcdScreen, "ALERT", sizeof(rt.lcdScreen));
+      snprintf(raw1, sizeof(raw1), "! SENSOR FAULT !");
+      snprintf(raw2, sizeof(raw2), "CHECK DHT11 WIRE");
+    } else if (insideHighTemp) {
+      strlcpy(rt.lcdScreen, "ALERT", sizeof(rt.lcdScreen));
+      snprintf(raw1, sizeof(raw1), "! INSIDE WARM !");
+      snprintf(raw2, sizeof(raw2), "CHECK COOLING");
+    } else if (mistRhPaused) {
+      strlcpy(rt.lcdScreen, "ALERT", sizeof(rt.lcdScreen));
+      snprintf(raw1, sizeof(raw1), "OUTSIDE RH HIGH");
+      snprintf(raw2, sizeof(raw2), "MIST PAUSED");
+    } else {
+      strlcpy(rt.lcdScreen, "B", sizeof(rt.lcdScreen));
+      if (rt.foamMoisturePct >= 100) {
+        snprintf(raw1, sizeof(raw1), "F:100%% Mist:%s", rt.mistOn ? "ON " : "OFF");
+      } else {
+        snprintf(raw1, sizeof(raw1), "Foam:%2d%% Mist:%s", rt.foamMoisturePct, rt.mistOn ? "ON" : "OFF");
+      }
+      snprintf(raw2, sizeof(raw2), "Pump:%-3s  [OK]", rt.pumpOn ? "ON" : "OFF");
+    }
+  } else if (rt.lcdScreenIdx == 2) {
+    strlcpy(rt.lcdScreen, "C", sizeof(rt.lcdScreen));
+    snprintf(raw1, sizeof(raw1), "WiFi:CHISYAN-2.0");
+    snprintf(raw2, sizeof(raw2), "PIN:%s   .4.1%s", rt.accessPin, rt.staConnected ? "+" : " ");
   } else {
-    currentLcdScreen = "C";
-    currentLcdLine1 = pad16(WiFi.status() == WL_CONNECTED ? "WiFi:CONNECTED" : "WiFi:CONNECTING");
-    currentLcdLine2 = pad16(String("PIN:") + accessPin + "  CHISYN");
+    strlcpy(rt.lcdScreen, "A", sizeof(rt.lcdScreen));
+    char inBuf[6], outBuf[6], dropBuf[6], rhBuf[6];
+    if (rt.inFault) {
+      strlcpy(inBuf, "--", sizeof(inBuf));
+      strlcpy(rhBuf, "--", sizeof(rhBuf));
+    } else {
+      snprintf(inBuf, sizeof(inBuf), "%dC", static_cast<int>(roundf(rt.inTemp)));
+      snprintf(rhBuf, sizeof(rhBuf), "%d%%", static_cast<int>(roundf(rt.inHum)));
+    }
+    if (rt.outFault) {
+      strlcpy(outBuf, "--", sizeof(outBuf));
+    } else {
+      snprintf(outBuf, sizeof(outBuf), "%dC", static_cast<int>(roundf(rt.outTemp)));
+    }
+    if (rt.inFault || rt.outFault) {
+      strlcpy(dropBuf, "--", sizeof(dropBuf));
+    } else {
+      snprintf(dropBuf, sizeof(dropBuf), "%dC", static_cast<int>(roundf(rt.outTemp - rt.inTemp)));
+    }
+    snprintf(raw1, sizeof(raw1), "In:%-3s Out:%-3s", inBuf, outBuf);
+    snprintf(raw2, sizeof(raw2), "Drop:%-3s RH:%-3s", dropBuf, rhBuf);
   }
 
-  lcd.setCursor(0, 0);
-  lcd.print(currentLcdLine1);
-  lcd.setCursor(0, 1);
-  lcd.print(currentLcdLine2);
+  pad16(raw1, rt.lcdLine1);
+  pad16(raw2, rt.lcdLine2);
+  writeLcdIfChanged(rt.lcdLine1, rt.lcdLine2);
 }
 
-void applyServerCommand(JsonObject cmd) {
-  String action = cmd["action"] | "";
+void recordHistorySample() {
+  HistoryPoint pt{};
+  pt.t = millis() / 1000UL;
+  pt.inValid = !rt.inFault;
+  pt.outValid = !rt.outFault;
+  pt.inT = pt.inValid ? round1f(rt.inTemp) : 0.0f;
+  pt.outT = pt.outValid ? round1f(rt.outTemp) : 0.0f;
+  pt.foam = static_cast<uint8_t>(constrain(rt.foamMoisturePct, 0, 100));
+  pt.outRh = pt.outValid ? static_cast<uint8_t>(constrain(static_cast<int>(roundf(rt.outHum)), 0, 100)) : 0;
+  pt.inRh = pt.inValid ? static_cast<uint8_t>(constrain(static_cast<int>(roundf(rt.inHum)), 0, 100)) : 0;
+
+  rt.history[rt.historyHead] = pt;
+  rt.historyHead = (rt.historyHead + 1) % HISTORY_CAPACITY;
+  if (rt.historyCount < HISTORY_CAPACITY) {
+    rt.historyCount++;
+  }
+}
+
+static int remainingSec(unsigned long now, unsigned long startMs, unsigned long totalMs) {
+  unsigned long elapsed = now - startMs;
+  if (elapsed >= totalMs) return 0;
+  return static_cast<int>((totalMs - elapsed + 999UL) / 1000UL);
+}
+
+void populateStatusObject(JsonObject root) {
   unsigned long now = millis();
+  unsigned long uptimeSec = now / 1000UL;
 
-  if (action == "SET_MODE") {
-    String mode = cmd["mode"] | "AUTO";
-    isManualMode = (mode == "MANUAL");
-    if (!isManualMode) { manualPump = false; manualMist = false; }
-  } else if (action == "SET_PUMP" && !tankLockout) {
-    manualPump = cmd["on"] | false;
-    pumpStateMs = now;
-  } else if (action == "SET_MIST" && !tankLockout) {
-    demoMistActive = false;
-    manualMist = cmd["on"] | false;
-  } else if (action == "PULSE_PUMP" && !tankLockout) {
-    int sec = constrain((int)(cmd["durationSec"] | 10), 1, cfg.pumpMaxRunSec);
-    pulsePumpActive = true;
-    pulsePumpStartMs = now;
-    pulsePumpDurMs = (unsigned long)sec * 1000UL;
-    pumpStateMs = now;
-  } else if (action == "DEMO_MIST" && !tankLockout) {
-    int sec = constrain((int)(cmd["durationSec"] | 20), 1, 60);
-    demoMistActive = true;
-    demoMistStartMs = now;
-    demoMistDurMs = (unsigned long)sec * 1000UL;
-  } else if (action == "SAMPLE_FOAM_NOW") {
-    readMoistureProbe();
-  } else if (action == "RESET_LOCKOUT") {
-    tankLockout = false;
-    dryCycleCount = 0;
-    buzzerMuted = false;
-    pulsePumpActive = false;
-    demoMistActive = false;
-    pumpState = "IDLE";
-    mistState = "DUTY_ON";
-    mistStateMs = now;
-  } else if (action == "MUTE_BUZZER") {
-    buzzerMuted = true;
-  } else if (action == "CHIRP_BUZZER") {
-    buzzerChirpActive = true;
-    buzzerChirpStartMs = now;
-  }
-}
+  root["bootId"] = rt.bootId;
+  root["uptimeSec"] = uptimeSec;
+  root["timestamp"] = uptimeSec;
+  root["mode"] = rt.isManualMode ? "MANUAL" : "AUTO";
 
-void syncConfigFromResponse(JsonObject serverCfg) {
-  if (serverCfg.isNull()) return;
-  bool changed = false;
-  if (!serverCfg["foamDryRaw"].isNull() && cfg.foamDryRaw != serverCfg["foamDryRaw"].as<int>()) {
-    cfg.foamDryRaw = serverCfg["foamDryRaw"].as<int>(); changed = true;
-  }
-  if (!serverCfg["foamWetRaw"].isNull() && cfg.foamWetRaw != serverCfg["foamWetRaw"].as<int>()) {
-    cfg.foamWetRaw = serverCfg["foamWetRaw"].as<int>(); changed = true;
-  }
-  if (!serverCfg["moistureLowPct"].isNull() && cfg.moistureLowPct != serverCfg["moistureLowPct"].as<int>()) {
-    cfg.moistureLowPct = serverCfg["moistureLowPct"].as<int>(); changed = true;
-  }
-  if (!serverCfg["mistRhCutoffPct"].isNull() && cfg.mistRhCutoffPct != serverCfg["mistRhCutoffPct"].as<int>()) {
-    cfg.mistRhCutoffPct = serverCfg["mistRhCutoffPct"].as<int>(); changed = true;
-  }
-  if (!serverCfg["tempHighC"].isNull() && fabs(cfg.tempHighC - serverCfg["tempHighC"].as<float>()) > 0.05f) {
-    cfg.tempHighC = serverCfg["tempHighC"].as<float>(); changed = true;
-  }
-  if (!serverCfg["pumpMaxRunSec"].isNull() && cfg.pumpMaxRunSec != serverCfg["pumpMaxRunSec"].as<int>()) {
-    cfg.pumpMaxRunSec = constrain(serverCfg["pumpMaxRunSec"].as<int>(), 3, 20); changed = true;
-  }
-  if (!serverCfg["pumpSoakCooldownSec"].isNull() && cfg.pumpSoakCooldownSec != serverCfg["pumpSoakCooldownSec"].as<int>()) {
-    cfg.pumpSoakCooldownSec = constrain(serverCfg["pumpSoakCooldownSec"].as<int>(), 10, 120); changed = true;
-  }
-  if (!serverCfg["mistOnSec"].isNull() && cfg.mistOnSec != serverCfg["mistOnSec"].as<int>()) {
-    cfg.mistOnSec = constrain(serverCfg["mistOnSec"].as<int>(), 5, 60); changed = true;
-  }
-  if (!serverCfg["mistOffSec"].isNull() && cfg.mistOffSec != serverCfg["mistOffSec"].as<int>()) {
-    cfg.mistOffSec = constrain(serverCfg["mistOffSec"].as<int>(), 10, 180); changed = true;
-  }
-  if (changed) saveConfig();
-}
-
-void handleIngestResponse(const String &respBody) {
-  JsonDocument resp;
-  if (!deserializeJson(resp, respBody)) {
-    syncConfigFromResponse(resp["config"].as<JsonObject>());
-    for (JsonObject cmd : resp["commands"].as<JsonArray>()) applyServerCommand(cmd);
-  }
-}
-
-void sendTelemetry() {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  JsonDocument doc;
-  doc["deviceId"] = DEVICE_ID;
-  doc["bootId"] = bootId;
-  doc["pin"] = accessPin;
-  doc["fwVersion"] = "2.0.0";
-  doc["source"] = "esp32";
-  doc["uptimeSec"] = millis() / 1000UL;
-  doc["mode"] = isManualMode ? "MANUAL" : "AUTO";
-
-  JsonObject sensors = doc["sensors"].to<JsonObject>();
-  if (!inFault) {
-    sensors["insideTempC"] = roundf(inTemp * 10.0f) / 10.0f;
-    sensors["insideHumidity"] = roundf(inHum * 10.0f) / 10.0f;
+  JsonObject sensors = root["sensors"].to<JsonObject>();
+  if (!rt.inFault) {
+    sensors["insideTempC"] = round1f(rt.inTemp);
+    sensors["insideHumidity"] = round1f(rt.inHum);
   } else {
     sensors["insideTempC"] = nullptr;
     sensors["insideHumidity"] = nullptr;
   }
-  if (!outFault) {
-    sensors["outsideTempC"] = roundf(outTemp * 10.0f) / 10.0f;
-    sensors["outsideHumidity"] = roundf(outHum * 10.0f) / 10.0f;
+  if (!rt.outFault) {
+    sensors["outsideTempC"] = round1f(rt.outTemp);
+    sensors["outsideHumidity"] = round1f(rt.outHum);
   } else {
     sensors["outsideTempC"] = nullptr;
     sensors["outsideHumidity"] = nullptr;
   }
-  sensors["insideFault"] = inFault;
-  sensors["outsideFault"] = outFault;
-  sensors["foamMoisturePct"] = foamMoisturePct;
-  sensors["foamRawAdc"] = foamRawAdc;
+  if (!rt.inFault && !rt.outFault) {
+    sensors["deltaT"] = round1f(rt.outTemp - rt.inTemp);
+  } else {
+    sensors["deltaT"] = nullptr;
+  }
+  sensors["insideFault"] = rt.inFault;
+  sensors["outsideFault"] = rt.outFault;
+  sensors["insideNanStreak"] = rt.inNanStreak;
+  sensors["outsideNanStreak"] = rt.outNanStreak;
+  sensors["foamMoisturePct"] = rt.foamMoisturePct;
+  sensors["foamRawAdc"] = rt.foamRawAdc;
+  sensors["probeActive"] = rt.probeActive;
+  sensors["nextProbeInSec"] = remainingSec(now, rt.lastProbeMs, PROBE_INTERVAL_MS);
 
-  JsonObject actuators = doc["actuators"].to<JsonObject>();
-  actuators["pumpOn"] = pumpOn;
-  actuators["pumpState"] = pumpState;
-  actuators["mistOn"] = mistOn;
-  actuators["mistState"] = mistState;
-  actuators["buzzerMuted"] = buzzerMuted;
+  int pumpTimerSec = 0;
+  int pumpMaxSec = cfg.pumpMaxRunSec;
+  if (rt.pulsePumpActive) {
+    pumpTimerSec = remainingSec(now, rt.pulsePumpStartMs, rt.pulsePumpDurMs);
+  } else if (strcmp(rt.pumpState, "PUMPING") == 0 || strcmp(rt.pumpState, "MANUAL_ON") == 0) {
+    pumpTimerSec = remainingSec(now, rt.pumpStateMs, static_cast<unsigned long>(cfg.pumpMaxRunSec) * 1000UL);
+  } else if (strcmp(rt.pumpState, "SOAK_COOLDOWN") == 0) {
+    pumpMaxSec = cfg.pumpSoakCooldownSec;
+    pumpTimerSec = remainingSec(now, rt.pumpStateMs, static_cast<unsigned long>(cfg.pumpSoakCooldownSec) * 1000UL);
+  }
 
-  JsonObject alerts = doc["alerts"].to<JsonObject>();
-  alerts["tankEmptyLockout"] = tankLockout;
+  int mistTimerSec = 0;
+  int mistCycleTotalSec = 20;
+  int demoRemSec = 0;
+  if (rt.demoMistActive) {
+    demoRemSec = remainingSec(now, rt.demoMistStartMs, rt.demoMistDurMs);
+    mistTimerSec = demoRemSec;
+    mistCycleTotalSec = static_cast<int>(rt.demoMistDurMs / 1000UL);
+  } else if (strcmp(rt.mistState, "DUTY_ON") == 0) {
+    mistCycleTotalSec = cfg.mistOnSec;
+    mistTimerSec = remainingSec(now, rt.mistStateMs, static_cast<unsigned long>(cfg.mistOnSec) * 1000UL);
+  } else if (strcmp(rt.mistState, "DUTY_OFF") == 0) {
+    mistCycleTotalSec = cfg.mistOffSec;
+    mistTimerSec = remainingSec(now, rt.mistStateMs, static_cast<unsigned long>(cfg.mistOffSec) * 1000UL);
+  }
 
-  bool anyErr = tankLockout || inFault || outFault || (!inFault && inTemp > cfg.tempHighC);
-  JsonObject leds = doc["leds"].to<JsonObject>();
-  leds["green"] = anyErr ? "OFF" : "SOLID";
-  leds["yellow"] = (pumpOn || mistOn) ? "SOLID" : (mistState == "RH_PAUSED" ? "BLINK_SLOW" : "OFF");
-  leds["red"] = anyErr ? "BLINK_FAST" : "OFF";
+  int buzzerMuteRemSec = 0;
+  if (rt.tankLockout && !rt.buzzerMuted) {
+    buzzerMuteRemSec = remainingSec(now, rt.lockoutBuzzerStartMs, BUZZER_LOCKOUT_MUTE_MS);
+  }
 
-  JsonObject lcdObj = doc["lcd"].to<JsonObject>();
-  lcdObj["screen"] = currentLcdScreen;
-  lcdObj["line1"] = currentLcdLine1;
-  lcdObj["line2"] = currentLcdLine2;
+  JsonObject actuators = root["actuators"].to<JsonObject>();
+  actuators["pumpOn"] = rt.pumpOn;
+  actuators["pumpState"] = rt.pumpState;
+  actuators["pumpTimerSec"] = pumpTimerSec;
+  actuators["pumpMaxSec"] = pumpMaxSec;
+  actuators["dryCycleCount"] = rt.dryCycleCount;
+  actuators["maxDryCycles"] = MAX_DRY_CYCLES;
+  actuators["mistOn"] = rt.mistOn;
+  actuators["mistState"] = rt.mistState;
+  actuators["mistTimerSec"] = mistTimerSec;
+  actuators["mistCycleTotalSec"] = mistCycleTotalSec;
+  actuators["demoMistActive"] = rt.demoMistActive;
+  actuators["demoMistRemainingSec"] = demoRemSec;
+  actuators["relayStaggerMs"] = RELAY_STAGGER_MS;
+  actuators["buzzerMuted"] = rt.buzzerMuted;
+  actuators["buzzerActive"] = rt.buzzerActive;
+  actuators["buzzerMuteRemainingSec"] = buzzerMuteRemSec;
+
+  JsonObject leds = root["leds"].to<JsonObject>();
+  leds["green"] = rt.ledGreen;
+  leds["yellow"] = rt.ledYellow;
+  leds["red"] = rt.ledRed;
+
+  JsonObject alerts = root["alerts"].to<JsonObject>();
+  alerts["tankEmptyLockout"] = rt.tankLockout;
+  alerts["mistRhPaused"] = !rt.outFault && (rt.outHum >= static_cast<float>(cfg.mistRhCutoffPct));
+  alerts["insideHighTemp"] = !rt.inFault && (rt.inTemp > static_cast<float>(cfg.highTempCeilingC));
+  alerts["insideCondensation"] = !rt.inFault && (rt.inHum > 95.0f);
+  alerts["insideSensorFault"] = rt.inFault;
+  alerts["outsideSensorFault"] = rt.outFault;
+
+  JsonObject lcdObj = root["lcd"].to<JsonObject>();
+  lcdObj["screen"] = rt.lcdScreen;
+  lcdObj["line1"] = rt.lcdLine1;
+  lcdObj["line2"] = rt.lcdLine2;
+
+  JsonObject configObj = root["config"].to<JsonObject>();
+  configObj["foamDryRaw"] = cfg.foamDryRaw;
+  configObj["foamWetRaw"] = cfg.foamWetRaw;
+  configObj["foamTriggerPct"] = cfg.foamTriggerPct;
+  configObj["mistRhCutoffPct"] = cfg.mistRhCutoffPct;
+  configObj["highTempCeilingC"] = cfg.highTempCeilingC;
+  configObj["pumpMaxRunSec"] = cfg.pumpMaxRunSec;
+  configObj["pumpSoakCooldownSec"] = cfg.pumpSoakCooldownSec;
+  configObj["mistOnSec"] = cfg.mistOnSec;
+  configObj["mistOffSec"] = cfg.mistOffSec;
+}
+
+void populateHistoryJson(JsonDocument& doc) {
+  doc["intervalSec"] = HISTORY_INTERVAL_MS / 1000UL;
+  JsonArray points = doc["points"].to<JsonArray>();
+  int startIdx = (rt.historyCount < HISTORY_CAPACITY) ? 0 : rt.historyHead;
+  for (int i = 0; i < rt.historyCount; i++) {
+    int idx = (startIdx + i) % HISTORY_CAPACITY;
+    const HistoryPoint& pt = rt.history[idx];
+    // Dashboard charts require numeric values (it calls toFixed on every point),
+    // so samples taken during a DHT11 fault are skipped, matching the web UI's own rule.
+    if (!pt.inValid || !pt.outValid) continue;
+    JsonObject o = points.add<JsonObject>();
+    o["t"] = pt.t;
+    o["inT"] = pt.inT;
+    o["inRh"] = pt.inRh;
+    o["outT"] = pt.outT;
+    o["outRh"] = pt.outRh;
+    o["foam"] = pt.foam;
+  }
+}
+
+bool executeControlAction(const char* actionRaw, JsonObjectConst payload,
+                          int& httpStatus, const char*& errCode, String& outMsg) {
+  String action = actionRaw ? String(actionRaw) : String("");
+  action.toUpperCase();
+  unsigned long now = millis();
+  httpStatus = 200;
+  errCode = nullptr;
+
+  if (action == "SET_MODE") {
+    String mode = payload["mode"] | "";
+    mode.toUpperCase();
+    if (mode != "AUTO" && mode != "MANUAL") {
+      httpStatus = 400;
+      errCode = "BAD_MODE";
+      outMsg = "Mode must be AUTO or MANUAL.";
+      return false;
+    }
+    rt.isManualMode = (mode == "MANUAL");
+    if (!rt.isManualMode) {
+      rt.manualPump = false;
+      rt.manualMist = false;
+      if (strcmp(rt.pumpState, "MANUAL_ON") == 0) {
+        strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
+      }
+      strlcpy(rt.mistState, "DUTY_ON", sizeof(rt.mistState));
+      rt.mistStateMs = now;
+    }
+    outMsg = "Mode switched to " + mode;
+  } else if (action == "SET_PUMP") {
+    bool on = payload["on"] | false;
+    if (on && rt.tankLockout) {
+      httpStatus = 409;
+      errCode = "TANK_EMPTY_LOCKOUT";
+      outMsg = "Cannot start pump while empty-tank lockout is active.";
+      return false;
+    }
+    if (on) {
+      rt.isManualMode = true;
+      rt.pulsePumpActive = false;
+      rt.pumpStartMoisture = rt.foamMoisturePct;
+      rt.manualPump = true;
+      rt.pumpStateMs = now;
+      strlcpy(rt.pumpState, "MANUAL_ON", sizeof(rt.pumpState));
+      outMsg = "Water pump ON (capped at " + String(cfg.pumpMaxRunSec) + "s)";
+    } else {
+      rt.manualPump = false;
+      rt.pulsePumpActive = false;
+      if (strcmp(rt.pumpState, "SOAK_COOLDOWN") != 0) {
+        strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
+      }
+      outMsg = "Water pump OFF";
+    }
+  } else if (action == "SET_MIST") {
+    bool on = payload["on"] | false;
+    if (on && rt.tankLockout) {
+      httpStatus = 409;
+      errCode = "TANK_EMPTY_LOCKOUT";
+      outMsg = "Cannot start mist makers while empty-tank lockout is active.";
+      return false;
+    }
+    rt.demoMistActive = false;
+    rt.isManualMode = true;
+    rt.manualMist = on;
+    strlcpy(rt.mistState, on ? "MANUAL_ON" : "OFF", sizeof(rt.mistState));
+    outMsg = on ? "Mist makers x2 ON" : "Mist makers x2 OFF";
+  } else if (action == "PULSE_PUMP") {
+    if (rt.tankLockout) {
+      httpStatus = 409;
+      errCode = "TANK_EMPTY_LOCKOUT";
+      outMsg = "Cannot pulse pump while empty-tank lockout is active.";
+      return false;
+    }
+    int sec = constrain(static_cast<int>(payload["durationSec"] | 10), 3, cfg.pumpMaxRunSec);
+    rt.pumpStartMoisture = rt.foamMoisturePct;
+    rt.pulsePumpActive = true;
+    rt.pulsePumpStartMs = now;
+    rt.pulsePumpDurMs = static_cast<unsigned long>(sec) * 1000UL;
+    rt.pumpStateMs = now;
+    strlcpy(rt.pumpState, "PUMPING", sizeof(rt.pumpState));
+    outMsg = "Foam wetting pulse started (" + String(sec) + "s)";
+  } else if (action == "DEMO_MIST") {
+    if (rt.tankLockout) {
+      httpStatus = 409;
+      errCode = "TANK_EMPTY_LOCKOUT";
+      outMsg = "Refill tank and reset lockout before demo mist burst.";
+      return false;
+    }
+    int sec = constrain(static_cast<int>(payload["durationSec"] | 20), 5, 30);
+    rt.demoMistActive = true;
+    rt.demoMistStartMs = now;
+    rt.demoMistDurMs = static_cast<unsigned long>(sec) * 1000UL;
+    strlcpy(rt.mistState, "DEMO_BURST", sizeof(rt.mistState));
+    outMsg = "Demo mist burst started (" + String(sec) + "s)";
+  } else if (action == "SAMPLE_FOAM_NOW") {
+    readMoistureProbe();
+    rt.lastProbeMs = now;
+    outMsg = "Sampled GPIO 32 (80ms pulse): " + String(rt.foamRawAdc) + " ADC";
+  } else if (action == "RESET_LOCKOUT") {
+    rt.tankLockout = false;
+    rt.dryCycleCount = 0;
+    rt.buzzerMuted = false;
+    rt.pulsePumpActive = false;
+    rt.demoMistActive = false;
+    rt.manualPump = false;
+    strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
+    strlcpy(rt.mistState, rt.isManualMode ? (rt.manualMist ? "MANUAL_ON" : "OFF") : "DUTY_ON", sizeof(rt.mistState));
+    rt.mistStateMs = now;
+    outMsg = "Tank lockout cleared - resuming cooling";
+  } else if (action == "MUTE_BUZZER") {
+    rt.buzzerMuted = true;
+    outMsg = "Buzzer muted";
+  } else if (action == "CHIRP_BUZZER") {
+    rt.buzzerChirpActive = true;
+    rt.buzzerChirpStartMs = now;
+    outMsg = "Test chirp triggered on GPIO 19";
+  } else {
+    httpStatus = 400;
+    errCode = "UNKNOWN_ACTION";
+    outMsg = "Unknown action: " + action;
+    return false;
+  }
+
+  updateControlLogic();
+  updateAlertsLedsLcd();
+  return true;
+}
+
+// --- Optional Node.js + SQLite Cloud Sync (when ENABLE_CLOUD_SYNC == true) ---
+
+static void syncConfigFromCloud(JsonObjectConst serverCfg) {
+  if (serverCfg.isNull()) return;
+  CoolerConfig next = cfg;
+  bool changed = false;
+
+  if (!serverCfg["foamDryRaw"].isNull()) {
+    int v = constrain(serverCfg["foamDryRaw"].as<int>(), 0, 4095);
+    if (v != next.foamDryRaw) { next.foamDryRaw = v; changed = true; }
+  }
+  if (!serverCfg["foamWetRaw"].isNull()) {
+    int v = constrain(serverCfg["foamWetRaw"].as<int>(), 0, 4095);
+    if (v != next.foamWetRaw) { next.foamWetRaw = v; changed = true; }
+  }
+  // Accept both Node.js key (moistureLowPct) and API_CONTRACT key (foamTriggerPct)
+  JsonVariantConst trigVar = !serverCfg["foamTriggerPct"].isNull()
+                               ? serverCfg["foamTriggerPct"]
+                               : serverCfg["moistureLowPct"];
+  if (!trigVar.isNull()) {
+    int v = constrain(trigVar.as<int>(), 15, 85);
+    if (v != next.foamTriggerPct) { next.foamTriggerPct = v; changed = true; }
+  }
+  if (!serverCfg["mistRhCutoffPct"].isNull()) {
+    int v = constrain(serverCfg["mistRhCutoffPct"].as<int>(), 60, 95);
+    if (v != next.mistRhCutoffPct) { next.mistRhCutoffPct = v; changed = true; }
+  }
+  JsonVariantConst tempVar = !serverCfg["highTempCeilingC"].isNull()
+                               ? serverCfg["highTempCeilingC"]
+                               : serverCfg["tempHighC"];
+  if (!tempVar.isNull()) {
+    int v = constrain(static_cast<int>(roundf(tempVar.as<float>())), 15, 45);
+    if (v != next.highTempCeilingC) { next.highTempCeilingC = v; changed = true; }
+  }
+  if (!serverCfg["pumpMaxRunSec"].isNull()) {
+    int v = constrain(serverCfg["pumpMaxRunSec"].as<int>(), 3, 20);
+    if (v != next.pumpMaxRunSec) { next.pumpMaxRunSec = v; changed = true; }
+  }
+  if (!serverCfg["pumpSoakCooldownSec"].isNull()) {
+    int v = constrain(serverCfg["pumpSoakCooldownSec"].as<int>(), 10, 120);
+    if (v != next.pumpSoakCooldownSec) { next.pumpSoakCooldownSec = v; changed = true; }
+  }
+  if (!serverCfg["mistOnSec"].isNull()) {
+    int v = constrain(serverCfg["mistOnSec"].as<int>(), 5, 60);
+    if (v != next.mistOnSec) { next.mistOnSec = v; changed = true; }
+  }
+  if (!serverCfg["mistOffSec"].isNull()) {
+    int v = constrain(serverCfg["mistOffSec"].as<int>(), 10, 180);
+    if (v != next.mistOffSec) { next.mistOffSec = v; changed = true; }
+  }
+
+  if (changed && abs(next.foamDryRaw - next.foamWetRaw) >= 100) {
+    cfg = next;
+    saveConfigToNvs();
+  }
+}
+
+static void sendCloudTelemetry() {
+  if (!rt.staEnabled || WiFi.status() != WL_CONNECTED) return;
+  unsigned long now = millis();
+  if (lastCloudFailMs != 0 && (now - lastCloudFailMs < 15000UL)) return;
+
+  JsonDocument doc;
+  populateStatusObject(doc.to<JsonObject>());
+  doc["deviceId"] = DEVICE_ID;
+  doc["pin"] = rt.accessPin;
+  doc["fwVersion"] = CHISYAN_FW_VERSION;
+  doc["source"] = "esp32";
 
   String body;
   serializeJson(doc, body);
 
   HTTPClient http;
-  http.setTimeout(4000);
+  http.setConnectTimeout(1500);
+  http.setTimeout(1500);
   String url = String(SERVER_INGEST_URL);
+  int httpCode = -1;
+
   if (url.startsWith("https://")) {
     WiFiClientSecure client;
-    client.setInsecure(); // Prototype HTTPS convenience; install CA cert for production hardening
-    http.begin(client, url);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-Key", DEVICE_API_KEY);
-    if (http.POST(body) == 200) handleIngestResponse(http.getString());
-    http.end();
-  } else {
-    http.begin(url);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-Key", DEVICE_API_KEY);
-    if (http.POST(body) == 200) handleIngestResponse(http.getString());
-    http.end();
+    client.setInsecure(); // Prototype convenience; install root CA for production
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("X-Device-Key", DEVICE_API_KEY);
+      httpCode = http.POST(body);
+      if (httpCode == 200) {
+        JsonDocument resp;
+        if (!deserializeJson(resp, http.getString())) {
+          syncConfigFromCloud(resp["config"].as<JsonObjectConst>());
+          for (JsonObjectConst cmd : resp["commands"].as<JsonArrayConst>()) {
+            int dummyStatus = 200;
+            const char* dummyErr = nullptr;
+            String dummyMsg;
+            executeControlAction(cmd["action"] | "", cmd, dummyStatus, dummyErr, dummyMsg);
+          }
+        }
+      }
+      http.end();
+    }
+  } else if (url.startsWith("http://")) {
+    if (http.begin(url)) {
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("X-Device-Key", DEVICE_API_KEY);
+      httpCode = http.POST(body);
+      if (httpCode == 200) {
+        JsonDocument resp;
+        if (!deserializeJson(resp, http.getString())) {
+          syncConfigFromCloud(resp["config"].as<JsonObjectConst>());
+          for (JsonObjectConst cmd : resp["commands"].as<JsonArrayConst>()) {
+            int dummyStatus = 200;
+            const char* dummyErr = nullptr;
+            String dummyMsg;
+            executeControlAction(cmd["action"] | "", cmd, dummyStatus, dummyErr, dummyMsg);
+          }
+        }
+      }
+      http.end();
+    }
   }
+
+  if (httpCode == 200) {
+    lastCloudFailMs = 0;
+  } else {
+    lastCloudFailMs = millis();
+  }
+}
+
+static bool shouldEnableSta() {
+  if (!ENABLE_CLOUD_SYNC) return false;
+  if (strlen(WIFI_SSID) == 0) return false;
+  if (strcmp(WIFI_SSID, "YOUR_WIFI_OR_HOTSPOT_NAME") == 0) return false;
+  if (strlen(SERVER_INGEST_URL) == 0) return false;
+  return true;
 }
 
 void setup() {
   Serial.begin(115200);
+
   pinMode(PIN_MOIST_VCC, OUTPUT);
   digitalWrite(PIN_MOIST_VCC, LOW);
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_MOIST_ADC, ADC_11db);
+
   pinMode(PIN_RELAY_PUMP, OUTPUT);
   pinMode(PIN_RELAY_MIST, OUTPUT);
   writeRelayPin(PIN_RELAY_PUMP, false);
@@ -580,59 +947,84 @@ void setup() {
   pinMode(PIN_LED_RED, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
 
-  loadConfig();
+  loadConfigFromNvs();
   generateBootIdentity();
-  Serial.printf("CHISYAN 2.0 BootID=%s AccessPIN=%s\n", bootId, accessPin);
+  Serial.printf("CHISYAN 2.0 BootID=%s AccessPIN=%s\n", rt.bootId, rt.accessPin);
 
   Wire.begin(21, 22);
   lcd.init();
   lcd.backlight();
-  lcd.setCursor(0, 0);
-  lcd.print("CHISYAN 2.0     ");
-  lcd.setCursor(0, 1);
-  lcd.print(String("PIN:") + accessPin + " Booting ");
+  char bootL1[17], bootL2[17];
+  pad16("CHISYAN 2.0", bootL1);
+  char pinBoot[17];
+  snprintf(pinBoot, sizeof(pinBoot), "PIN:%s Booting", rt.accessPin);
+  pad16(pinBoot, bootL2);
+  writeLcdIfChanged(bootL1, bootL2);
 
   dhtIn.begin();
   dhtOut.begin();
 
-  WiFi.mode(WIFI_STA);
+  rt.staEnabled = shouldEnableSta();
   WiFi.persistent(false);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.printf("Connecting to Wi-Fi: %s\n", WIFI_SSID);
+  if (rt.staEnabled) {
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.printf("Dual-mode AP+STA: SoftAP='%s' + STA='%s'\n", CHISYAN_AP_SSID, WIFI_SSID);
+  } else {
+    WiFi.mode(WIFI_AP);
+    Serial.printf("Offline SoftAP mode: SSID='%s' IP=%s\n", CHISYAN_AP_SSID, CHISYAN_AP_IP_STR);
+  }
 
-  // Allow DHT11 sensors to stabilize after power-on before first read
+  ChisyanWeb::begin();
+
+  // Allow DHT11 sensors to stabilize before first reading
   delay(2000);
   readDhtSensors();
   readMoistureProbe();
-  mistState = "DUTY_ON";
-  mistStateMs = millis();
-  lastProbeMs = millis();
-  lastWifiReconnectMs = millis();
+
+  unsigned long now = millis();
+  strlcpy(rt.mistState, "DUTY_ON", sizeof(rt.mistState));
+  rt.mistStateMs = now;
+  rt.lastProbeMs = now;
+  rt.lastLcdFlipMs = now;
+  rt.lastHistoryMs = now;
+  lastWifiReconnectMs = now;
+
+  recordHistorySample();
+  updateControlLogic();
+  updateAlertsLedsLcd();
 }
 
 void loop() {
-  unsigned long now = millis();
+  ChisyanWeb::handleLoop();
 
-  if (WiFi.status() != WL_CONNECTED && (now - lastWifiReconnectMs >= 30000UL)) {
+  unsigned long now = millis();
+  rt.staConnected = rt.staEnabled && (WiFi.status() == WL_CONNECTED);
+
+  if (rt.staEnabled && !rt.staConnected && (now - lastWifiReconnectMs >= 30000UL)) {
     lastWifiReconnectMs = now;
     WiFi.reconnect();
   }
 
-  if (now - lastProbeMs >= PROBE_INTERVAL_MS) {
-    lastProbeMs = now;
+  if (now - rt.lastProbeMs >= PROBE_INTERVAL_MS) {
+    rt.lastProbeMs = now;
     readDhtSensors();
     readMoistureProbe();
   }
 
   updateControlLogic();
-  updateLedsAndBuzzer();
-  updateLcd();
+  updateAlertsLedsLcd();
 
-  if (WiFi.status() == WL_CONNECTED && (now - lastIngestMs >= INGEST_INTERVAL_MS)) {
-    lastIngestMs = now;
-    sendTelemetry();
+  if (now - rt.lastHistoryMs >= HISTORY_INTERVAL_MS) {
+    rt.lastHistoryMs = now;
+    recordHistorySample();
   }
 
-  delay(50);
+  if (rt.staConnected && (now - lastIngestMs >= INGEST_INTERVAL_MS)) {
+    lastIngestMs = now;
+    sendCloudTelemetry();
+  }
+
+  delay(20);
 }
