@@ -14,7 +14,7 @@
  * Hardware GPIO Mapping (matches API_CONTRACT.md):
  *   - 16x2 I2C LCD (0x27 or 0x3F): SDA GPIO 21, SCL GPIO 22
  *   - Inside DHT11:                GPIO 4 (D4)
- *   - Outside DHT11:               GPIO 17 (TX2 / D17)
+ *   - Outside DHT11:               GPIO 15 (D15)
  *   - Moisture Analog (ADC1):      GPIO 32
  *   - Moisture Pulsed VCC:         GPIO 27
  *   - Relay Ch 1 (Water Pump):     GPIO 5

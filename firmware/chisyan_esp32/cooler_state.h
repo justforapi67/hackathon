@@ -10,7 +10,7 @@ static const char* const CHISYAN_AP_IP_STR   = "192.168.4.1";
 
 // Hardware GPIO map (matches API_CONTRACT.md)
 #define PIN_DHT_IN       4
-#define PIN_DHT_OUT      17
+#define PIN_DHT_OUT      15
 #define PIN_MOIST_ADC    32
 #define PIN_MOIST_VCC    27
 #define PIN_RELAY_PUMP   5
