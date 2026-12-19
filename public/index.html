@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="description" content="CHISYAN — Smart evaporative cooling system monitoring real ESP32 temperature, humidity, and moisture readings with Nepali &amp; English support.">
+  <meta name="theme-color" content="#F8F5EE">
+  <title>CHISYAN — Environmental Monitoring</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23245940'/%3E%3Cpath d='M16 5.5c4.2 5 7 9 7 13a7 7 0 1 1-14 0c0-4 2.8-8 7-13z' fill='%23F8F5EE' fill-opacity='.95'/%3E%3Cpath d='M16 14v8M12.5 18.5L16 15l3.5 3.5' stroke='%23245940' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <!-- Lock Screen (4-digit LCD PIN Gate) -->
+  <main id="lock-screen" class="lock-screen hidden" aria-label="CHISYAN PIN Lock">
+    <section class="lock-card">
+      <div class="lock-top">
+        <div class="brand-lockup">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2.6C15.8 7.1 18.5 10.6 18.5 14.3a6.5 6.5 0 1 1-13 0c0-3.7 2.7-7.2 6.5-11.7z"/>
+              <path d="M12 10.8v6.6M9.2 14.2 12 11.4l2.8 2.8"/>
+            </svg>
+          </div>
+          <div>
+            <h1 class="brand-title" data-i18n="brand.name">CHISYAN</h1>
+            <p class="brand-sub" data-i18n="brand.tagline">Smart Evaporative Cooling</p>
+          </div>
+        </div>
+        <div class="lock-prefs">
+          <button type="button" id="lock-lang-btn" class="ctrl-chip" aria-label="Switch language">ने</button>
+          <button type="button" id="lock-theme-btn" class="ctrl-chip icon-only" aria-label="Toggle theme"></button>
+        </div>
+      </div>
+
+      <div id="lock-esp-status" class="lock-status-row">
+        <span class="status-dot connecting"></span>
+        <span data-i18n="status.connecting">Connecting</span>
+      </div>
+
+      <p class="lock-prompt" data-i18n="lock.prompt">Enter the 4-digit PIN displayed on the CHISYAN LCD screen.</p>
+
+      <div id="pin-slots" class="pin-slots" role="group" aria-label="4-digit PIN">
+        <div class="pin-slot"></div>
+        <div class="pin-slot"></div>
+        <div class="pin-slot"></div>
+        <div class="pin-slot"></div>
+      </div>
+
+      <div id="pin-feedback" class="pin-feedback" role="alert" data-i18n="lock.hint">Enter 4-digit PIN</div>
+
+      <div class="keypad" aria-label="PIN keypad">
+        <button type="button" data-key="1">1</button>
+        <button type="button" data-key="2">2</button>
+        <button type="button" data-key="3">3</button>
+        <button type="button" data-key="4">4</button>
+        <button type="button" data-key="5">5</button>
+        <button type="button" data-key="6">6</button>
+        <button type="button" data-key="7">7</button>
+        <button type="button" data-key="8">8</button>
+        <button type="button" data-key="9">9</button>
+        <button type="button" class="key-fn" data-key="clear" data-i18n="lock.clear">Clear</button>
+        <button type="button" data-key="0">0</button>
+        <button type="button" class="key-fn" data-key="back" aria-label="Backspace">⌫</button>
+      </div>
+
+      <p class="lock-note" id="lock-pin-note"></p>
+    </section>
+  </main>
+
+  <!-- Main Application Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+    <aside id="sidebar" class="sidebar" aria-label="Sidebar Navigation"></aside>
+
+    <div class="app-main">
+      <header id="app-header" class="app-header"></header>
+      <main id="page-root" class="page-root" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/vendor/chart.umd.min.js"></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+{
+  "name": "chisyan-app",
+  "version": "2.0.0",
+  "description": "CHISYAN — Smart Evaporative Cooling System full-stack web app with persistent SQLite backend and ESP32 integration",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "simulate": "node scripts/simulate_esp32.js"
+  },
+  "dependencies": {
+    "chart.js": "^4.4.8",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  }
+}
