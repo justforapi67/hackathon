@@ -112,6 +112,18 @@ chisyan-app/
 
 ---
 
+## Install as Phone App (PWA)
+
+CHISYAN includes a Web App Manifest, PNG app icons (`192×192`, `512×512`, maskable `512×512`, and `180×180` Apple touch icon), and a network-first app-shell Service Worker (`/sw.js`). All `/api/*` requests strictly bypass the cache so sensor data is never stale.
+
+- **Android (Chrome / Edge):**
+  - Over **HTTPS** (e.g., free Cloudflare Tunnel or Render), open **Settings → Install Phone App → Install App** for 1-tap installation.
+  - Over local Wi-Fi HTTP (`http://<LAPTOP_IP>:8080`), open the browser menu (`⋮`) → **Add to Home screen**.
+- **iPhone / iPad (Safari):**
+  - Open CHISYAN, tap **Share (`↑`)** → **Add to Home Screen**.
+
+---
+
 ## Free Hosting Options (No Credit Card Required)
 
 ### Option A — Hackathon Venue Demo (Most Reliable)

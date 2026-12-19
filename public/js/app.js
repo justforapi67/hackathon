@@ -36,6 +36,10 @@ let lastPinSource = "default";
 let renderSeq = 0;
 let lastNavHash = "";
 let lastNavAt = 0;
+let deferredInstallPrompt = null;
+let isAppInstalled =
+  Boolean(window.matchMedia?.("(display-mode: standalone)").matches) ||
+  window.navigator.standalone === true;
 
 const lockEl = document.getElementById("lock-screen");
 const appShellEl = document.getElementById("app-shell");
@@ -257,6 +261,23 @@ function buildPageContext(seq, silent = false) {
       } else {
         toast(res.data?.message || t("analytics.loadSampleErr"), true);
       }
+    },
+    pwa: {
+      isInstalled: isAppInstalled,
+      canPrompt: Boolean(deferredInstallPrompt),
+      isIos: /iPhone|iPad|iPod/i.test(navigator.userAgent || ""),
+      async install() {
+        if (!deferredInstallPrompt) return;
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice.catch(() => null);
+        if (choice && choice.outcome === "accepted") {
+          toast(t("settings.pwaInstallAccepted"));
+        }
+        deferredInstallPrompt = null;
+        if (parseRoute().page === "settings") {
+          renderCurrentRoute({ refreshChrome: false, silent: true });
+        }
+      },
     },
   };
 }
@@ -499,6 +520,27 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "Backspace") { e.preventDefault(); pressKey("back"); }
   else if (e.key === "Escape") pressKey("clear");
 });
+
+// PWA install prompt & offline shell service worker
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  if (parseRoute().page === "settings") {
+    renderCurrentRoute({ refreshChrome: false, silent: true });
+  }
+});
+
+window.addEventListener("appinstalled", () => {
+  deferredInstallPrompt = null;
+  isAppInstalled = true;
+  if (parseRoute().page === "settings") {
+    renderCurrentRoute({ refreshChrome: false, silent: true });
+  }
+});
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
 
 // Boot
 applyTheme(theme);

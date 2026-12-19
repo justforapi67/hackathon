@@ -118,6 +118,28 @@ export async function renderSettingsPage(root, ctx) {
 
       <div class="pref-row">
         <div>
+          <div class="pref-label">${t("settings.pwaLabel")}</div>
+          <div class="pref-hint">${
+            ctx.pwa?.isInstalled
+              ? t("settings.pwaInstalledHint")
+              : ctx.pwa?.canPrompt
+                ? t("settings.pwaReadyHint")
+                : ctx.pwa?.isIos
+                  ? t("settings.pwaIosHint")
+                  : t("settings.pwaBrowserHint")
+          }</div>
+        </div>
+        ${
+          ctx.pwa?.isInstalled
+            ? `<span class="badge ok">${t("settings.pwaInstalled")}</span>`
+            : ctx.pwa?.canPrompt
+              ? `<button type="button" id="btn-install-pwa" class="btn-primary">${t("settings.pwaInstallBtn")}</button>`
+              : ""
+        }
+      </div>
+
+      <div class="pref-row">
+        <div>
           <div class="pref-label">${t("settings.lockLabel")}</div>
           <div class="pref-hint">${t("settings.lockHint")}</div>
         </div>
@@ -180,6 +202,15 @@ export async function renderSettingsPage(root, ctx) {
     loadSampleBtn.addEventListener("click", async () => {
       loadSampleBtn.disabled = true;
       await onLoadSample();
+    });
+  }
+
+  const installPwaBtn = root.querySelector("#btn-install-pwa");
+  if (installPwaBtn && ctx.pwa?.install) {
+    installPwaBtn.addEventListener("click", async () => {
+      installPwaBtn.disabled = true;
+      await ctx.pwa.install();
+      installPwaBtn.disabled = false;
     });
   }
 

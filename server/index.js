@@ -41,6 +41,12 @@ app.use(
     setHeaders(res, filePath) {
       if (filePath.endsWith(".html")) {
         res.setHeader("Cache-Control", "no-store");
+      } else if (filePath.endsWith("sw.js")) {
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("Service-Worker-Allowed", "/");
+      } else if (filePath.endsWith(".webmanifest")) {
+        res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache");
       }
     },
   })
