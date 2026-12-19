@@ -11,14 +11,14 @@ static const char* const CHISYAN_AP_IP_STR   = "192.168.4.1";
 // Hardware GPIO map (matches API_CONTRACT.md)
 #define PIN_DHT_IN       4
 #define PIN_DHT_OUT      15
-#define PIN_MOIST_ADC    32
-#define PIN_MOIST_VCC    27
-#define PIN_RELAY_PUMP   5
-#define PIN_RELAY_MIST   23
+#define PIN_MOIST_ADC    34     // ADC1_CH6 (input-only)
+#define PIN_MOIST_VCC    27     // Optional pulsed VCC (harmless if sensor VCC is wired to 3.3V)
+#define PIN_RELAY_PUMP   19     // D19
+#define PIN_RELAY_MIST   23     // D23
 #define PIN_LED_GREEN    25
 #define PIN_LED_YELLOW   26
 #define PIN_LED_RED      33
-#define PIN_BUZZER       19
+#define PIN_BUZZER       -1     // Not used
 #define LCD_I2C_ADDR     0x27   // Change to 0x3F if your I2C LCD backpack uses 0x3F
 
 // Set true for optocoupler relay modules that trigger on LOW

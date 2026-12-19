@@ -15,12 +15,12 @@
  *   - 16x2 I2C LCD (0x27 or 0x3F): SDA GPIO 21, SCL GPIO 22
  *   - Inside DHT11:                GPIO 4 (D4)
  *   - Outside DHT11:               GPIO 15 (D15)
- *   - Moisture Analog (ADC1):      GPIO 32
- *   - Moisture Pulsed VCC:         GPIO 27
- *   - Relay Ch 1 (Water Pump):     GPIO 5
+ *   - Moisture Analog (ADC1):      GPIO 34 (D34)
+ *   - Moisture Pulsed VCC (opt.):  GPIO 27 (D27, or wire VCC directly to 3.3V)
+ *   - Relay Ch 1 (Water Pump):     GPIO 19 (D19)
  *   - Relay Ch 2 (Mist x2):        GPIO 23 (D23)
  *   - LEDs (Green/Yellow/Red):     GPIO 25 / 26 / 33
- *   - Active Buzzer:               GPIO 19
+ *   - Active Buzzer:               Not used (disabled)
  *
  * Required Arduino Libraries (Library Manager):
  *   - DHT sensor library (Adafruit) + Adafruit Unified Sensor
@@ -438,7 +438,8 @@ void updateAlertsLedsLcd() {
   strlcpy(rt.ledRed, anyError ? "BLINK_FAST" : "OFF", sizeof(rt.ledRed));
   digitalWrite(PIN_LED_RED, anyError ? (fastBlink ? HIGH : LOW) : LOW);
 
-  // Buzzer (60s auto-mute on lockout + 600ms test chirp)
+  // Buzzer (optional; disabled when PIN_BUZZER < 0)
+#if PIN_BUZZER >= 0
   if (rt.tankLockout && !rt.buzzerMuted) {
     if (now - rt.lockoutBuzzerStartMs >= BUZZER_LOCKOUT_MUTE_MS) {
       rt.buzzerMuted = true;
@@ -450,6 +451,10 @@ void updateAlertsLedsLcd() {
   rt.buzzerActive = rt.buzzerChirpActive || (rt.tankLockout && !rt.buzzerMuted);
   bool buzzerDrive = rt.buzzerChirpActive || (rt.tankLockout && !rt.buzzerMuted && fastBlink);
   digitalWrite(PIN_BUZZER, buzzerDrive ? HIGH : LOW);
+#else
+  rt.buzzerChirpActive = false;
+  rt.buzzerActive = false;
+#endif
 
   // LCD rotation (every 3s)
   if (now - rt.lastLcdFlipMs >= LCD_CYCLE_MS) {
@@ -775,7 +780,7 @@ bool executeControlAction(const char* actionRaw, JsonObjectConst payload,
   } else if (action == "SAMPLE_FOAM_NOW") {
     readMoistureProbe();
     rt.lastProbeMs = now;
-    outMsg = "Sampled GPIO 32 (80ms pulse): " + String(rt.foamRawAdc) + " ADC";
+    outMsg = "Sampled GPIO " + String(PIN_MOIST_ADC) + ": " + String(rt.foamRawAdc) + " ADC";
   } else if (action == "RESET_LOCKOUT") {
     rt.tankLockout = false;
     rt.dryCycleCount = 0;
@@ -791,9 +796,13 @@ bool executeControlAction(const char* actionRaw, JsonObjectConst payload,
     rt.buzzerMuted = true;
     outMsg = "Buzzer muted";
   } else if (action == "CHIRP_BUZZER") {
+#if PIN_BUZZER >= 0
     rt.buzzerChirpActive = true;
     rt.buzzerChirpStartMs = now;
-    outMsg = "Test chirp triggered on GPIO 19";
+    outMsg = "Test chirp triggered on GPIO " + String(PIN_BUZZER);
+#else
+    outMsg = "Buzzer disabled (not connected)";
+#endif
   } else {
     httpStatus = 400;
     errCode = "UNKNOWN_ACTION";
@@ -958,13 +967,15 @@ void setup() {
   pinMode(PIN_LED_GREEN, OUTPUT);
   pinMode(PIN_LED_YELLOW, OUTPUT);
   pinMode(PIN_LED_RED, OUTPUT);
+#if PIN_BUZZER >= 0
   pinMode(PIN_BUZZER, OUTPUT);
+#endif
 
   loadConfigFromNvs();
   generateBootIdentity();
   Serial.printf("CHISYAN 2.0 BootID=%s AccessPIN=%s\n", rt.bootId, rt.accessPin);
-  Serial.printf("Pins: DHT_IN=GPIO%d DHT_OUT=GPIO%d PUMP=GPIO%d MIST=GPIO%d\n",
-                PIN_DHT_IN, PIN_DHT_OUT, PIN_RELAY_PUMP, PIN_RELAY_MIST);
+  Serial.printf("Pins: DHT_IN=GPIO%d DHT_OUT=GPIO%d MOIST=GPIO%d PUMP=GPIO%d MIST=GPIO%d\n",
+                PIN_DHT_IN, PIN_DHT_OUT, PIN_MOIST_ADC, PIN_RELAY_PUMP, PIN_RELAY_MIST);
 
   Wire.begin(21, 22);
   lcd.init();
