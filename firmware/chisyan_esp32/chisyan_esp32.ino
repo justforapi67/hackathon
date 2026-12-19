@@ -222,6 +222,7 @@ void readMoistureProbe() {
                 static_cast<float>(cfg.foamDryRaw - cfg.foamWetRaw);
     rt.foamMoisturePct = constrain(static_cast<int>(roundf(pct)), 0, 100);
   }
+  Serial.printf("[MOIST] GPIO%d: raw=%d (%d%%)\n", PIN_MOIST_ADC, rt.foamRawAdc, rt.foamMoisturePct);
 }
 
 static unsigned long lastDhtRetryMs = 0;
@@ -290,6 +291,8 @@ static void finishPumpCycleAndEvaluate(unsigned long now) {
   rt.pumpStateMs = now;
 }
 
+static unsigned long lastPumpMoistMs = 0;
+
 void updateControlLogic() {
   unsigned long now = millis();
   if (rt.probeActive && static_cast<long>(now - rt.probePulseEndMs) >= 0) {
@@ -305,6 +308,7 @@ void updateControlLogic() {
 
   bool targetPump = false;
   bool targetMist = false;
+  bool waterLow = (rt.foamMoisturePct < cfg.foamTriggerPct);
 
   // --- Pump safety & automation state machine ---
   if (rt.pulsePumpActive) {
@@ -336,12 +340,18 @@ void updateControlLogic() {
       strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
     }
   } else {
-    // AUTO pump mode
+    // AUTO pump mode: when water is low, turn pump ON and re-check moisture every 2s
     if (strcmp(rt.pumpState, "PUMPING") == 0) {
+      if (now - lastPumpMoistMs >= 2000UL) {
+        lastPumpMoistMs = now;
+        readMoistureProbe();
+        waterLow = (rt.foamMoisturePct < cfg.foamTriggerPct);
+      }
       unsigned long maxRunMs = static_cast<unsigned long>(cfg.pumpMaxRunSec) * 1000UL;
       if ((now - rt.pumpStateMs >= maxRunMs) || (rt.foamMoisturePct >= cfg.foamTriggerPct + 15)) {
         finishPumpCycleAndEvaluate(now);
         if (rt.tankLockout) return;
+        waterLow = (rt.foamMoisturePct < cfg.foamTriggerPct);
       } else {
         targetPump = true;
       }
@@ -350,10 +360,14 @@ void updateControlLogic() {
       if (now - rt.pumpStateMs >= soakMs) {
         strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
       }
-    } else if (rt.foamMoisturePct < cfg.foamTriggerPct) {
+    } else if (waterLow) {
       rt.pumpStartMoisture = rt.foamMoisturePct;
       strlcpy(rt.pumpState, "PUMPING", sizeof(rt.pumpState));
       rt.pumpStateMs = now;
+      lastPumpMoistMs = now;
+      // Show "Mist OFF Pump ON" immediately on the LCD when refill starts
+      rt.lcdScreenIdx = 1;
+      rt.lastLcdFlipMs = now;
       targetPump = true;
     } else {
       strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
@@ -363,7 +377,12 @@ void updateControlLogic() {
   // --- Mist state machine ---
   bool rhPaused = !rt.outFault && (rt.outHum >= static_cast<float>(cfg.mistRhCutoffPct));
   if (rt.demoMistActive) {
-    if (now - rt.demoMistStartMs < rt.demoMistDurMs) {
+    if (waterLow || targetPump) {
+      // Protect mist makers from running dry while water is low / pump is refilling
+      rt.demoMistActive = false;
+      targetMist = false;
+      strlcpy(rt.mistState, "OFF", sizeof(rt.mistState));
+    } else if (now - rt.demoMistStartMs < rt.demoMistDurMs) {
       targetMist = true;
       strlcpy(rt.mistState, "DEMO_BURST", sizeof(rt.mistState));
     } else {
@@ -376,6 +395,10 @@ void updateControlLogic() {
     if (rt.isManualMode) {
       targetMist = rt.manualMist;
       strlcpy(rt.mistState, rt.manualMist ? "MANUAL_ON" : "OFF", sizeof(rt.mistState));
+    } else if (waterLow || targetPump) {
+      // Water low or pump refilling: always keep mist makers OFF
+      targetMist = false;
+      strlcpy(rt.mistState, "OFF", sizeof(rt.mistState));
     } else if (rhPaused) {
       targetMist = false;
       strlcpy(rt.mistState, "RH_PAUSED", sizeof(rt.mistState));
@@ -412,6 +435,7 @@ void updateControlLogic() {
 void updateAlertsLedsLcd() {
   unsigned long now = millis();
 
+  bool waterLow = (rt.foamMoisturePct < cfg.foamTriggerPct);
   bool mistRhPaused = !rt.outFault && (rt.outHum >= static_cast<float>(cfg.mistRhCutoffPct));
   bool insideHighTemp = !rt.inFault && (rt.inTemp > static_cast<float>(cfg.highTempCeilingC));
   bool insideCondensation = !rt.inFault && (rt.inHum > 95.0f);
@@ -469,7 +493,11 @@ void updateAlertsLedsLcd() {
     snprintf(raw1, sizeof(raw1), "! CHECK WATER !");
     snprintf(raw2, sizeof(raw2), "PUMP & MIST OFF");
   } else if (rt.lcdScreenIdx == 1) {
-    if (rt.inFault || rt.outFault) {
+    if (waterLow || (!rt.isManualMode && rt.pumpOn)) {
+      strlcpy(rt.lcdScreen, "ALERT", sizeof(rt.lcdScreen));
+      snprintf(raw1, sizeof(raw1), "Water Low: %2d%%", rt.foamMoisturePct);
+      snprintf(raw2, sizeof(raw2), "%s", rt.pumpOn ? "Mist OFF Pump ON" : "Mist OFF Soak...");
+    } else if (rt.inFault || rt.outFault) {
       strlcpy(rt.lcdScreen, "ALERT", sizeof(rt.lcdScreen));
       snprintf(raw1, sizeof(raw1), "! SENSOR FAULT !");
       snprintf(raw2, sizeof(raw2), "CHECK DHT11 WIRE");
