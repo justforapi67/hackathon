@@ -12,6 +12,16 @@ export async function renderSettingsPage(root, ctx) {
   };
   const simCount = live?.counts?.simulated || 0;
 
+  const hw = live?.reading || live?.lastKnown || null;
+  const hwMode = hw?.mode || "—";
+  const hwPumpText = hw
+    ? `${hw.pumpOn ? t("settings.stateOn") : t("settings.stateOff")}${hw.pumpState ? ` · ${hw.pumpState}` : ""}`
+    : "—";
+  const hwMistText = hw
+    ? `${hw.mistOn ? t("settings.stateOn") : t("settings.stateOff")}${hw.mistState ? ` · ${hw.mistState}` : ""}`
+    : "—";
+  const hwAdcText = hw && hw.foamRawAdc !== null && hw.foamRawAdc !== undefined ? String(hw.foamRawAdc) : "—";
+
   root.innerHTML = `
     <div class="page-head">
       <h1 class="page-heading">${t("settings.title")}</h1>
@@ -132,13 +142,58 @@ export async function renderSettingsPage(root, ctx) {
           <span aria-hidden="true" style="color:var(--ink-muted);">▾</span>
         </summary>
         <p class="card-desc" style="margin-top:8px;">${t("settings.actuatorHint")}</p>
-        <div class="actuator-row">
-          <button type="button" data-ctrl='{"action":"SET_MODE","mode":"AUTO"}'>${t("settings.modeAuto")}</button>
-          <button type="button" data-ctrl='{"action":"SET_MODE","mode":"MANUAL"}'>${t("settings.modeManual")}</button>
-          <button type="button" class="btn-primary" data-ctrl='{"action":"PULSE_PUMP","durationSec":10}'>${t("settings.wetFoam")}</button>
-          <button type="button" class="btn-primary" data-ctrl='{"action":"DEMO_MIST","durationSec":20}'>${t("settings.demoMist")}</button>
-          <button type="button" class="btn-soft" data-ctrl='{"action":"MUTE_BUZZER"}'>${t("settings.muteBuzzer")}</button>
-          <button type="button" class="btn-soft" data-ctrl='{"action":"RESET_LOCKOUT"}'>${t("settings.resetLockout")}</button>
+
+        <div class="hw-status-row" aria-label="Hardware status">
+          <span class="badge ${hw?.mode === "MANUAL" ? "warn" : hw ? "accent" : ""}">${t("settings.hwStatusMode")}: ${hwMode}</span>
+          <span class="badge ${hw?.pumpOn ? "ok" : ""}">${t("settings.hwStatusPump")}: ${hwPumpText}</span>
+          <span class="badge ${hw?.mistOn ? "ok" : ""}">${t("settings.hwStatusMist")}: ${hwMistText}</span>
+          <span class="badge tabular">${t("settings.hwStatusAdc")}: ${hwAdcText}</span>
+        </div>
+
+        <div class="hw-subsection">
+          <h3 class="hw-subsection-title">${t("settings.manualSwitchesTitle")}</h3>
+          <p class="pref-hint">${t("settings.manualSwitchesHint")}</p>
+          <div class="actuator-row">
+            <button type="button" class="${hw?.mode === "AUTO" ? "btn-primary" : ""}" data-ctrl='{"action":"SET_MODE","mode":"AUTO"}'>${t("settings.modeAuto")}</button>
+            <button type="button" class="${hw?.mode === "MANUAL" ? "btn-primary" : ""}" data-ctrl='{"action":"SET_MODE","mode":"MANUAL"}'>${t("settings.modeManual")}</button>
+            <button type="button" class="btn-primary" data-ctrl='{"action":"SET_PUMP","on":true}'>${t("settings.pumpOn")}</button>
+            <button type="button" class="btn-soft" data-ctrl='{"action":"SET_PUMP","on":false}'>${t("settings.pumpOff")}</button>
+            <button type="button" class="btn-primary" data-ctrl='{"action":"SET_MIST","on":true}'>${t("settings.mistOn")}</button>
+            <button type="button" class="btn-soft" data-ctrl='{"action":"SET_MIST","on":false}'>${t("settings.mistOff")}</button>
+          </div>
+        </div>
+
+        <div class="hw-subsection">
+          <h3 class="hw-subsection-title">${t("settings.quickActionsTitle")}</h3>
+          <div class="actuator-row">
+            <button type="button" class="btn-primary" data-ctrl='{"action":"PULSE_PUMP","durationSec":10}'>${t("settings.wetFoam")}</button>
+            <button type="button" class="btn-primary" data-ctrl='{"action":"DEMO_MIST","durationSec":20}'>${t("settings.demoMist")}</button>
+            <button type="button" class="btn-soft" data-ctrl='{"action":"SAMPLE_FOAM_NOW"}'>${t("settings.sampleFoamNow")}</button>
+            <button type="button" class="btn-soft" data-ctrl='{"action":"CHIRP_BUZZER"}'>${t("settings.chirpBuzzer")}</button>
+            <button type="button" class="btn-soft" data-ctrl='{"action":"MUTE_BUZZER"}'>${t("settings.muteBuzzer")}</button>
+            <button type="button" class="btn-soft" data-ctrl='{"action":"RESET_LOCKOUT"}'>${t("settings.resetLockout")}</button>
+          </div>
+        </div>
+
+        <div class="hw-subsection">
+          <h3 class="hw-subsection-title">${t("settings.calTitle")}</h3>
+          <p class="pref-hint">${t("settings.calHint")}</p>
+          <form id="calibration-form">
+            <div class="form-grid">
+              <div class="field">
+                <label for="s-foam-dry">${t("settings.calDryRaw")}</label>
+                <input id="s-foam-dry" type="number" step="1" min="0" max="4095" value="${s.foamDryRaw ?? 3250}" required>
+              </div>
+              <div class="field">
+                <label for="s-foam-wet">${t("settings.calWetRaw")}</label>
+                <input id="s-foam-wet" type="number" step="1" min="0" max="4095" value="${s.foamWetRaw ?? 1250}" required>
+              </div>
+            </div>
+            <div class="form-actions">
+              <span class="pref-hint tabular">${t("settings.hwStatusAdc")}: ${hwAdcText}</span>
+              <button type="submit" class="btn-primary">${t("settings.calSave")}</button>
+            </div>
+          </form>
         </div>
       </details>
     </div>
@@ -167,6 +222,20 @@ export async function renderSettingsPage(root, ctx) {
     });
     if (res.ok) {
       onToast(t("settings.savedMsg"));
+      await onRefreshLive();
+    } else {
+      onToast(res.data?.message || t("settings.saveErr"), true);
+    }
+  });
+
+  root.querySelector("#calibration-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const res = await api.saveSettings({
+      foamDryRaw: Number(root.querySelector("#s-foam-dry").value),
+      foamWetRaw: Number(root.querySelector("#s-foam-wet").value),
+    });
+    if (res.ok) {
+      onToast(t("settings.calSavedMsg"));
       await onRefreshLive();
     } else {
       onToast(res.data?.message || t("settings.saveErr"), true);
@@ -206,6 +275,9 @@ export async function renderSettingsPage(root, ctx) {
   root.querySelectorAll("[data-ctrl]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const payload = JSON.parse(btn.getAttribute("data-ctrl"));
+      if ((payload.action === "SET_PUMP" || payload.action === "SET_MIST") && hw?.mode !== "MANUAL") {
+        await api.control({ action: "SET_MODE", mode: "MANUAL" });
+      }
       const res = await api.control(payload);
       if (res.ok) {
         onToast(res.data?.esp32Connected ? t("settings.cmdQueued") : t("settings.cmdQueuedOffline"));
