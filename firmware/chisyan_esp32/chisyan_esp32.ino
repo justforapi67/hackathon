@@ -153,6 +153,13 @@ void resetConfigDefaults() {
 
 void loadConfigFromNvs() {
   prefs.begin("chisyan", true);
+  int ver = prefs.getInt("cfgVer", 0);
+  if (ver < NVS_CONFIG_VERSION) {
+    prefs.end();
+    resetConfigDefaults();
+    saveConfigToNvs();
+    return;
+  }
   cfg.foamDryRaw          = prefs.getInt("dryRaw", cfg.foamDryRaw);
   cfg.foamWetRaw          = prefs.getInt("wetRaw", cfg.foamWetRaw);
   cfg.foamTriggerPct      = prefs.getInt("moistLow", cfg.foamTriggerPct);
@@ -169,7 +176,7 @@ void loadConfigFromNvs() {
   cfg.foamWetRaw          = constrain(cfg.foamWetRaw, 0, 4095);
   if (abs(cfg.foamDryRaw - cfg.foamWetRaw) < 100) {
     cfg.foamDryRaw = 3250;
-    cfg.foamWetRaw = 1250;
+    cfg.foamWetRaw = 1500;
   }
   cfg.foamTriggerPct      = constrain(cfg.foamTriggerPct, 15, 85);
   cfg.mistRhCutoffPct     = constrain(cfg.mistRhCutoffPct, 60, 95);
@@ -182,6 +189,7 @@ void loadConfigFromNvs() {
 
 void saveConfigToNvs() {
   prefs.begin("chisyan", false);
+  prefs.putInt("cfgVer", NVS_CONFIG_VERSION);
   prefs.putInt("dryRaw", cfg.foamDryRaw);
   prefs.putInt("wetRaw", cfg.foamWetRaw);
   prefs.putInt("moistLow", cfg.foamTriggerPct);
@@ -340,15 +348,23 @@ void updateControlLogic() {
       strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
     }
   } else {
-    // AUTO pump mode: when water is low, turn pump ON and re-check moisture every 2s
+    // AUTO pump mode: pump ON when moisture < 30% (cfg.foamTriggerPct),
+    // pump OFF when moisture > 70% (PUMP_STOP_MOISTURE_PCT), re-checking every 2s
     if (strcmp(rt.pumpState, "PUMPING") == 0) {
       if (now - lastPumpMoistMs >= 2000UL) {
         lastPumpMoistMs = now;
         readMoistureProbe();
         waterLow = (rt.foamMoisturePct < cfg.foamTriggerPct);
       }
+      int stopPct = (PUMP_STOP_MOISTURE_PCT > cfg.foamTriggerPct + 15)
+                        ? PUMP_STOP_MOISTURE_PCT
+                        : (cfg.foamTriggerPct + 15);
       unsigned long maxRunMs = static_cast<unsigned long>(cfg.pumpMaxRunSec) * 1000UL;
-      if ((now - rt.pumpStateMs >= maxRunMs) || (rt.foamMoisturePct >= cfg.foamTriggerPct + 15)) {
+      if (rt.foamMoisturePct > stopPct) {
+        rt.dryCycleCount = 0;
+        strlcpy(rt.pumpState, "IDLE", sizeof(rt.pumpState));
+        waterLow = false;
+      } else if (now - rt.pumpStateMs >= maxRunMs) {
         finishPumpCycleAndEvaluate(now);
         if (rt.tankLockout) return;
         waterLow = (rt.foamMoisturePct < cfg.foamTriggerPct);

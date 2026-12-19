@@ -35,12 +35,14 @@ static const char* const CHISYAN_AP_IP_STR   = "192.168.4.1";
 #define BUZZER_CHIRP_MS        600UL
 #define HISTORY_CAPACITY       90
 #define MAX_DRY_CYCLES         2
+#define PUMP_STOP_MOISTURE_PCT 70    // Stop pump when moisture > 70%
+#define NVS_CONFIG_VERSION     2     // Bump to migrate old NVS defaults cleanly
 
 // Factory defaults & validation bounds (matches API_CONTRACT.md)
 struct CoolerConfig {
   int foamDryRaw          = 3250; // 0..4095
-  int foamWetRaw          = 1250; // 0..4095 (|dry - wet| >= 100)
-  int foamTriggerPct      = 45;   // 15..85
+  int foamWetRaw          = 1500; // 0..4095 (~96% when fully wet; |dry - wet| >= 100)
+  int foamTriggerPct      = 30;   // 15..85 (pump ON when moisture < 30%)
   int mistRhCutoffPct     = 86;   // 60..95
   int highTempCeilingC    = 28;   // 15..45
   int pumpMaxRunSec       = 11;   // 3..20
