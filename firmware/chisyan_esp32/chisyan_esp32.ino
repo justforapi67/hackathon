@@ -13,8 +13,8 @@
  *
  * Hardware GPIO Mapping (matches API_CONTRACT.md):
  *   - 16x2 I2C LCD (0x27 or 0x3F): SDA GPIO 21, SCL GPIO 22
- *   - Inside DHT (DHT11/DHT22):    GPIO 4
- *   - Outside DHT (DHT11/DHT22):   GPIO 18
+ *   - Inside DHT11:                GPIO 4 (D4)
+ *   - Outside DHT11:               GPIO 13 (D13)
  *   - Moisture Analog (ADC1):      GPIO 32
  *   - Moisture Pulsed VCC:         GPIO 27
  *   - Relay Ch 1 (Water Pump):     GPIO 5
@@ -949,10 +949,11 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_MOIST_ADC, ADC_11db);
 
-  pinMode(PIN_RELAY_PUMP, OUTPUT);
-  pinMode(PIN_RELAY_MIST, OUTPUT);
+  // Pre-set inactive relay level BEFORE pinMode(OUTPUT) to prevent active-LOW boot click
   writeRelayPin(PIN_RELAY_PUMP, false);
   writeRelayPin(PIN_RELAY_MIST, false);
+  pinMode(PIN_RELAY_PUMP, OUTPUT);
+  pinMode(PIN_RELAY_MIST, OUTPUT);
 
   pinMode(PIN_LED_GREEN, OUTPUT);
   pinMode(PIN_LED_YELLOW, OUTPUT);
@@ -975,8 +976,16 @@ void setup() {
   pad16(pinBoot, bootL2);
   writeLcdIfChanged(bootL1, bootL2);
 
+  // Stabilize and read DHT11 sensors BEFORE starting Wi-Fi SoftAP (avoids RF/power dip)
   dhtIn.begin();
   dhtOut.begin();
+  delay(2200);
+  readDhtSensors();
+  if (rt.inFault || rt.outFault) {
+    delay(2200);
+    retryFaultedDhtSensors();
+  }
+  readMoistureProbe();
 
   rt.staEnabled = shouldEnableSta();
   WiFi.persistent(false);
@@ -991,11 +1000,6 @@ void setup() {
   }
 
   ChisyanWeb::begin();
-
-  // Allow DHT11 sensors to stabilize before first reading
-  delay(2200);
-  readDhtSensors();
-  readMoistureProbe();
 
   unsigned long now = millis();
   strlcpy(rt.mistState, "DUTY_ON", sizeof(rt.mistState));

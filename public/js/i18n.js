@@ -128,7 +128,7 @@ export const TRANSLATIONS = {
       noteCooler: "Inside air measured {d} °C cooler than the outside reference sensor.",
       noteWarmer: "Inside air measured {d} °C warmer than the outside reference sensor.",
       noteEqual: "Inside and outside temperatures are currently equal.",
-      noteMissingBoth: "Both the inside (GPIO 4) and outside (GPIO 18) temperature sensors must provide valid readings to verify temperature reduction.",
+      noteMissingBoth: "Both the inside (GPIO 4) and outside (GPIO 13) temperature sensors must provide valid readings to verify temperature reduction.",
       noteSingleOnly: "Only one temperature sensor reading is currently available. A single sensor cannot independently prove cooling reduction caused by CHISYAN.",
       theorySection: "Measured Data vs. Scientific Principle",
       theoryBody: "Evaporative cooling lowers air temperature when water absorbs latent heat during evaporation. Actual temperature reduction depends strongly on ambient relative humidity, airflow, and foam wetness. All numbers above come strictly from recorded sensors; no theoretical drop is presented as a measured result.",
@@ -163,7 +163,7 @@ export const TRANSLATIONS = {
         },
         OUTSIDE_SENSOR_FAULT: {
           title: "Outside DHT11 Sensor Fault",
-          desc: "Invalid or missing reading from outside reference sensor (GPIO 18).",
+          desc: "Invalid or missing reading from outside reference sensor (GPIO 13).",
         },
         TEMP_HIGH: {
           title: "Temperature Above Threshold",
@@ -226,7 +226,7 @@ export const TRANSLATIONS = {
       components: [
         ["ESP32 Microcontroller", "Main Board", "Reads sensors, runs safety interlocks, displays LCD PIN, posts readings over Wi-Fi."],
         ["Inside DHT11", "GPIO 4", "Measures cooling chamber temperature (°C) and relative humidity (%)."],
-        ["Outside DHT11", "GPIO 18", "Measures ambient outside temperature and humidity for ΔT comparison and mist cutoff."],
+        ["Outside DHT11", "GPIO 13", "Measures ambient outside temperature and humidity for ΔT comparison and mist cutoff."],
         ["Moisture Sensor (ADC1 + Pulsed VCC)", "GPIO 32 / GPIO 27", "Measures outer cooling foam wetness while pulsing power to reduce probe corrosion."],
         ["Water Pump Relay (Ch 1)", "GPIO 5", "Wets the cooling foam with runtime and empty-tank dry-cycle protection."],
         ["Mist Maker Relay ×2 (Ch 2)", "GPIO 23", "Operates ultrasonic misting on duty cycle; pauses automatically in high humidity."],
@@ -478,7 +478,7 @@ export const TRANSLATIONS = {
       noteCooler: "भित्री हावा बाहिरी सन्दर्भ सेन्सरभन्दा {d} °C चिसो मापन भएको छ।",
       noteWarmer: "भित्री हावा बाहिरी सन्दर्भ सेन्सरभन्दा {d} °C तातो मापन भएको छ।",
       noteEqual: "हाल भित्र र बाहिरको तापक्रम बराबर छ।",
-      noteMissingBoth: "वास्तविक तापक्रम कमी प्रमाणित गर्न भित्री (GPIO 4) र बाहिरी (GPIO 18) दुवै सेन्सरको मान्य मापन आवश्यक हुन्छ।",
+      noteMissingBoth: "वास्तविक तापक्रम कमी प्रमाणित गर्न भित्री (GPIO 4) र बाहिरी (GPIO 13) दुवै सेन्सरको मान्य मापन आवश्यक हुन्छ।",
       noteSingleOnly: "हाल एउटा मात्र तापक्रम सेन्सरको मापन उपलब्ध छ। एउटै सेन्सरले चिस्यान कमी प्रमाणित गर्न सक्दैन।",
       theorySection: "मापन गरिएको डाटा र वैज्ञानिक सिद्धान्त",
       theoryBody: "पानी बाष्पीकरण हुँदा वरिपरिबाट ताप सोस्छ र हावाको तापक्रम घट्न सक्छ। वास्तविक चिस्यान बाहिरी आर्द्रता, हावा प्रवाह र फोमको चिसोपनमा निर्भर हुन्छ। माथिका सबै अङ्क वास्तविक सेन्सरबाट आएका हुन्।",
@@ -513,7 +513,7 @@ export const TRANSLATIONS = {
         },
         OUTSIDE_SENSOR_FAULT: {
           title: "बाहिरी DHT11 सेन्सर समस्या",
-          desc: "बाहिरी सन्दर्भ सेन्सर (GPIO 18) बाट अमान्य वा हराएको मापन।",
+          desc: "बाहिरी सन्दर्भ सेन्सर (GPIO 13) बाट अमान्य वा हराएको मापन।",
         },
         TEMP_HIGH: {
           title: "तापक्रम सीमाभन्दा माथि",
@@ -576,7 +576,7 @@ export const TRANSLATIONS = {
       components: [
         ["ESP32 माइक्रोकन्ट्रोलर", "मुख्य बोर्ड", "सेन्सर पढ्ने, सुरक्षा जाँच गर्ने, LCD PIN देखाउने र Wi-Fi बाट डाटा पठाउने।"],
         ["भित्री DHT11", "GPIO 4", "भित्री बाकसको तापक्रम (°C) र आर्द्रता (%) मापन गर्छ।"],
-        ["बाहिरी DHT11", "GPIO 18", "बाहिरी तापक्रम र आर्द्रता मापन गरी ΔT तुलना र मिस्ट सीमा जाँच गर्छ।"],
+        ["बाहिरी DHT11", "GPIO 13", "बाहिरी तापक्रम र आर्द्रता मापन गरी ΔT तुलना र मिस्ट सीमा जाँच गर्छ।"],
         ["मोइस्चर सेन्सर (ADC1 + पल्स VCC)", "GPIO 32 / GPIO 27", "फोमको चिसोपन नाप्छ र खिया जोगाउन पल्स पावर प्रयोग गर्छ।"],
         ["पानी पम्प रिले (Ch 1)", "GPIO 5", "समय सीमा र खाली ट्याङ्की सुरक्षासहित फोम भिजाउँछ।"],
         ["मिस्ट मेकर रिले ×२ (Ch 2)", "GPIO 23", "उच्च आर्द्रतामा आफै रोकिने गरी मिस्ट चलाउँछ।"],
