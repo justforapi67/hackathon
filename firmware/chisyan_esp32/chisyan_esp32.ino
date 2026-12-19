@@ -13,8 +13,8 @@
  *
  * Hardware GPIO Mapping (matches API_CONTRACT.md):
  *   - 16x2 I2C LCD (0x27 or 0x3F): SDA GPIO 21, SCL GPIO 22
- *   - Inside DHT11:                GPIO 4
- *   - Outside DHT11:               GPIO 16
+ *   - Inside DHT (DHT11/DHT22):    GPIO 4
+ *   - Outside DHT (DHT11/DHT22):   GPIO 18
  *   - Moisture Analog (ADC1):      GPIO 32
  *   - Moisture Pulsed VCC:         GPIO 27
  *   - Relay Ch 1 (Water Pump):     GPIO 5
@@ -66,8 +66,30 @@
 #include "cooler_state.h"
 #include "web_server.h"
 
-DHT dhtIn(PIN_DHT_IN, DHT_TYPE);
-DHT dhtOut(PIN_DHT_OUT, DHT_TYPE);
+struct DhtChannel {
+  uint8_t pin;
+  DHT dht11;
+  DHT dht22;
+  uint8_t detectedType; // 0 = undetected, DHT11, or DHT22
+  bool try22Next;
+
+  explicit DhtChannel(uint8_t p)
+      : pin(p), dht11(p, DHT11), dht22(p, DHT22), detectedType(0), try22Next(true) {}
+
+  void begin() {
+    dht11.begin();
+    dht22.begin();
+  }
+
+  const char* typeName() const {
+    if (detectedType == DHT22) return "DHT22";
+    if (detectedType == DHT11) return "DHT11";
+    return "AUTO";
+  }
+};
+
+DhtChannel dhtIn(PIN_DHT_IN);
+DhtChannel dhtOut(PIN_DHT_OUT);
 LiquidCrystal_I2C lcd(LCD_I2C_ADDR, 16, 2);
 Preferences prefs;
 
@@ -224,30 +246,105 @@ void readMoistureProbe() {
   }
 }
 
-void readDhtSensors() {
-  float ti = dhtIn.readTemperature();
-  float hi = dhtIn.readHumidity();
-  if (isnan(ti) || isnan(hi) || ti < -20.0f || ti > 80.0f || hi < 0.0f || hi > 100.0f) {
-    rt.inNanStreak++;
-    if (rt.inNanStreak >= 3) rt.inFault = true;
+static bool tryReadDhtDriver(DHT& drv, float& outT, float& outH) {
+  float t = drv.readTemperature();
+  float h = drv.readHumidity();
+  if (isnan(t) || isnan(h) || t < -20.0f || t > 80.0f || h < 0.0f || h > 100.0f) {
+    return false;
+  }
+  outT = t;
+  outH = h;
+  return true;
+}
+
+static void updateDhtChannel(DhtChannel& ch, float& tempField, float& humField,
+                             int& nanStreak, bool& faultFlag) {
+  float t = NAN;
+  float h = NAN;
+  bool ok = false;
+
+  if (ch.detectedType == DHT22) {
+    ok = tryReadDhtDriver(ch.dht22, t, h);
+  } else if (ch.detectedType == DHT11) {
+    ok = tryReadDhtDriver(ch.dht11, t, h);
   } else {
-    rt.inTemp = ti;
-    rt.inHum = hi;
-    rt.inNanStreak = 0;
-    rt.inFault = false;
+    // Unknown/faulted sensor: alternate DHT22 and DHT11 probes across 15s cycles.
+    // DHT22 is tried first because DHT11 humidity bytes (>=20) decode as >=512% RH
+    // under DHT22 and are cleanly rejected, whereas reading a DHT22 as DHT11 produces
+    // plausible-looking bogus temperatures (e.g., 10-12C decoded as ~1C).
+    if (ch.try22Next) {
+      if (tryReadDhtDriver(ch.dht22, t, h)) {
+        ch.detectedType = DHT22;
+        ok = true;
+      }
+    } else {
+      if (tryReadDhtDriver(ch.dht11, t, h)) {
+        ch.detectedType = DHT11;
+        ok = true;
+      }
+    }
+    ch.try22Next = !ch.try22Next;
   }
 
-  float to = dhtOut.readTemperature();
-  float ho = dhtOut.readHumidity();
-  if (isnan(to) || isnan(ho) || to < -20.0f || to > 80.0f || ho < 0.0f || ho > 100.0f) {
-    rt.outNanStreak++;
-    if (rt.outNanStreak >= 3) rt.outFault = true;
+  if (ok) {
+    tempField = t;
+    humField = h;
+    nanStreak = 0;
+    faultFlag = false;
   } else {
-    rt.outTemp = to;
-    rt.outHum = ho;
-    rt.outNanStreak = 0;
-    rt.outFault = false;
+    nanStreak++;
+    if (nanStreak >= 3) {
+      faultFlag = true;
+      ch.detectedType = 0;
+      ch.try22Next = true;
+    }
   }
+}
+
+void detectDhtSensorsAtBoot() {
+  float t = NAN, h = NAN;
+
+  // Step 1: Probe both channels as DHT22 first (safe: DHT11 cannot pass DHT22 RH<=100% check)
+  if (tryReadDhtDriver(dhtIn.dht22, t, h)) {
+    dhtIn.detectedType = DHT22;
+    rt.inTemp = t; rt.inHum = h; rt.inNanStreak = 0; rt.inFault = false;
+  }
+  if (tryReadDhtDriver(dhtOut.dht22, t, h)) {
+    dhtOut.detectedType = DHT22;
+    rt.outTemp = t; rt.outHum = h; rt.outNanStreak = 0; rt.outFault = false;
+  }
+
+  // Step 2: For any channel not detected as DHT22, wait one DHT interval and probe as DHT11
+  if (dhtIn.detectedType == 0 || dhtOut.detectedType == 0) {
+    delay(2100);
+    if (dhtIn.detectedType == 0 && tryReadDhtDriver(dhtIn.dht11, t, h)) {
+      dhtIn.detectedType = DHT11;
+      rt.inTemp = t; rt.inHum = h; rt.inNanStreak = 0; rt.inFault = false;
+    }
+    if (dhtOut.detectedType == 0 && tryReadDhtDriver(dhtOut.dht11, t, h)) {
+      dhtOut.detectedType = DHT11;
+      rt.outTemp = t; rt.outHum = h; rt.outNanStreak = 0; rt.outFault = false;
+    }
+  }
+
+  Serial.printf("[DHT BOOT] IN(GPIO%u,%s): %s | OUT(GPIO%u,%s): %s\n",
+                dhtIn.pin, dhtIn.typeName(), rt.inFault ? "FAULT" : "OK",
+                dhtOut.pin, dhtOut.typeName(), rt.outFault ? "FAULT" : "OK");
+  if (!rt.inFault) Serial.printf("  IN  = %.1fC, %.1f%% RH\n", rt.inTemp, rt.inHum);
+  if (!rt.outFault) Serial.printf("  OUT = %.1fC, %.1f%% RH\n", rt.outTemp, rt.outHum);
+}
+
+void readDhtSensors() {
+  updateDhtChannel(dhtIn, rt.inTemp, rt.inHum, rt.inNanStreak, rt.inFault);
+  updateDhtChannel(dhtOut, rt.outTemp, rt.outHum, rt.outNanStreak, rt.outFault);
+
+  Serial.printf("[DHT] IN(GPIO%u,%s): ", dhtIn.pin, dhtIn.typeName());
+  if (rt.inFault) Serial.printf("FAULT(nan=%d)", rt.inNanStreak);
+  else Serial.printf("%.1fC %.0f%%", rt.inTemp, rt.inHum);
+
+  Serial.printf(" | OUT(GPIO%u,%s): ", dhtOut.pin, dhtOut.typeName());
+  if (rt.outFault) Serial.printf("FAULT(nan=%d)\n", rt.outNanStreak);
+  else Serial.printf("%.1fC %.0f%%\n", rt.outTemp, rt.outHum);
 }
 
 static void triggerTankLockout(unsigned long now) {
@@ -978,9 +1075,9 @@ void setup() {
 
   ChisyanWeb::begin();
 
-  // Allow DHT11 sensors to stabilize before first reading
-  delay(2000);
-  readDhtSensors();
+  // Allow DHT sensors to stabilize, then auto-detect DHT22 vs DHT11 per channel
+  delay(2100);
+  detectDhtSensorsAtBoot();
   readMoistureProbe();
 
   unsigned long now = millis();
