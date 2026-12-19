@@ -5,6 +5,7 @@ import { getThemeIcon, renderHeader, updateHeaderStatus } from "./components/hea
 import { destroyAllCharts } from "./components/charts.js";
 import { renderDashboardPage } from "./pages/dashboard.js";
 import { renderSensorDetailPage } from "./pages/sensorDetail.js";
+import { renderSensorControlsPage } from "./pages/sensorControls.js";
 import { renderAnalyticsPage } from "./pages/analytics.js";
 import { renderPerformancePage } from "./pages/performance.js";
 import { renderAlertsPage } from "./pages/alertsPage.js";
@@ -17,7 +18,7 @@ import { renderSettingsPage } from "./pages/settings.js";
 const THEME_KEY = "chisyan_theme";
 const COLLAPSE_KEY = "chisyan_sidebar_collapsed";
 const POLL_KEY = "chisyan_poll_sec";
-const LIVE_PAGES = new Set(["dashboard", "sensors", "performance", "alerts", "analytics"]);
+const LIVE_PAGES = new Set(["dashboard", "sensors", "controls", "performance", "alerts", "analytics"]);
 
 let theme = readPref(THEME_KEY) || (window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 let sidebarCollapsed = readPref(COLLAPSE_KEY) === "1";
@@ -126,6 +127,7 @@ function parseRoute() {
   const valid = new Set([
     "dashboard",
     "sensors",
+    "controls",
     "analytics",
     "performance",
     "alerts",
@@ -143,6 +145,7 @@ function pageHeaderLabel(route) {
   const map = {
     dashboard: "nav.dashboard",
     sensors: "nav.sensors",
+    controls: "nav.controls",
     analytics: "nav.analytics",
     performance: "nav.performance",
     alerts: "nav.alerts",
@@ -272,6 +275,9 @@ function renderCurrentRoute({ refreshChrome = true, silent = false } = {}) {
       break;
     case "sensors":
       renderSensorDetailPage(pageRootEl, ctx, route.param || "temperature");
+      break;
+    case "controls":
+      renderSensorControlsPage(pageRootEl, ctx);
       break;
     case "analytics":
       renderAnalyticsPage(pageRootEl, ctx);
