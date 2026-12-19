@@ -66,5 +66,6 @@ export const api = {
   getSettings: () => request("/api/settings"),
   saveSettings: (payload) => request("/api/settings", { method: "PUT", body: payload }),
   control: (payload) => request("/api/control", { method: "POST", body: payload }),
+  loadSimulatedSample: () => request("/api/data/simulate-sample", { method: "POST" }),
   clearSimulated: () => request("/api/data/simulated", { method: "DELETE" }),
 };

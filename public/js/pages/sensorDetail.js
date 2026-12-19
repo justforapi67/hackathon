@@ -4,14 +4,14 @@ import { destroyAllCharts, renderLineChart } from "../components/charts.js";
 
 export async function renderSensorDetailPage(root, ctx, sensorType = "temperature") {
   const type = ["temperature", "humidity", "moisture"].includes(sensorType) ? sensorType : "temperature";
-  const { live, isStaleRender } = ctx;
+  const { live, isStaleRender, onNavigate, onLoadSample, silent } = ctx;
   const data = live?.reading || live?.lastKnown || null;
   const settings = live?.settings || {};
   const stats = live?.stats24h || { temp: {}, humidity: {}, moisture: {} };
   const isStale = Boolean(live?.isStale && live?.lastKnown);
   const isSim = Boolean(data && data.source === "simulated");
 
-  let label, unit, currentVal, minVal, maxVal, statusText, statusCls, extraHtml = "";
+  let label, unit, currentVal, minVal, maxVal, statusText, statusCls, extraLabel, extraVal;
 
   if (type === "temperature") {
     label = t("dashboard.temperature");
@@ -29,8 +29,8 @@ export async function renderSensorDetailPage(root, ctx, sensorType = "temperatur
       statusCls = "ok";
       statusText = t("sensors.tempNormal");
     }
-    const outVal = data && !data.outsideFault && data.outsideTempC !== null ? `${Number(data.outsideTempC).toFixed(1)} ${unit}` : "—";
-    extraHtml = `<div class="stat-box"><div class="stat-box-label">${t("sensors.outsideRef")}</div><div class="stat-box-value tabular">${outVal}</div></div>`;
+    extraLabel = t("sensors.outsideRef");
+    extraVal = data && !data.outsideFault && data.outsideTempC !== null ? `${Number(data.outsideTempC).toFixed(1)} ${unit}` : "—";
   } else if (type === "humidity") {
     label = t("dashboard.humidity");
     unit = t("common.unitPct");
@@ -50,8 +50,8 @@ export async function renderSensorDetailPage(root, ctx, sensorType = "temperatur
       statusCls = "ok";
       statusText = t("sensors.humNormal");
     }
-    const outVal = data && !data.outsideFault && data.outsideHumidity !== null ? `${Math.round(data.outsideHumidity)}${unit}` : "—";
-    extraHtml = `<div class="stat-box"><div class="stat-box-label">${t("sensors.outsideRef")}</div><div class="stat-box-value tabular">${outVal}</div></div>`;
+    extraLabel = t("sensors.outsideRef");
+    extraVal = data && !data.outsideFault && data.outsideHumidity !== null ? `${Math.round(data.outsideHumidity)}${unit}` : "—";
   } else {
     label = t("dashboard.moisture");
     unit = t("common.unitPct");
@@ -68,63 +68,86 @@ export async function renderSensorDetailPage(root, ctx, sensorType = "temperatur
       statusCls = "ok";
       statusText = t("sensors.moistNormal");
     }
-    const adcVal = data && data.foamRawAdc !== null ? String(data.foamRawAdc) : "—";
-    extraHtml = `<div class="stat-box"><div class="stat-box-label">${t("sensors.rawAdc")}</div><div class="stat-box-value tabular">${adcVal}</div></div>`;
+    extraLabel = t("sensors.rawAdc");
+    extraVal = data && data.foamRawAdc !== null ? String(data.foamRawAdc) : "—";
   }
 
-  root.innerHTML = `
-    <a href="#/dashboard" class="back-link">${t("sensors.backToDashboard")}</a>
-    <div class="page-head">
-      <h1 class="page-heading">${label}</h1>
-      <p class="page-subtitle">${t("sensors.subtitle")}</p>
-    </div>
-
-    ${isStale ? `<div class="notice-bar" role="status">${t("dashboard.staleBanner", { t: formatExactTime(live.lastUpdatedAt) })}</div>` : ""}
-    ${isSim ? `<div class="notice-bar" role="status">${t("dashboard.simBanner")}</div>` : ""}
-
-    <div class="toolbar-row">
-      <div class="segmented" role="tablist">
-        <button type="button" class="${type === "temperature" ? "active" : ""}" data-sensor-tab="temperature">${t("sensors.tabTemp")}</button>
-        <button type="button" class="${type === "humidity" ? "active" : ""}" data-sensor-tab="humidity">${t("sensors.tabHum")}</button>
-        <button type="button" class="${type === "moisture" ? "active" : ""}" data-sensor-tab="moisture">${t("sensors.tabMoist")}</button>
+  const canPatchSilent = Boolean(silent && root.querySelector("#sensor-detail-chart-host"));
+  if (!canPatchSilent) {
+    root.innerHTML = `
+      <a href="#/dashboard" class="back-link">${t("sensors.backToDashboard")}</a>
+      <div class="page-head">
+        <h1 class="page-heading">${label}</h1>
+        <p class="page-subtitle">${t("sensors.subtitle")}</p>
       </div>
-      <span class="badge ${statusCls}">${statusText}</span>
-    </div>
 
-    <div class="card">
-      <div class="stat-grid-4">
-        <div class="stat-box">
-          <div class="stat-box-label">${t("sensors.current")}</div>
-          <div class="stat-box-value tabular">${currentVal}${currentVal !== "—" ? ` <span style="font-size:16px;color:var(--ink-muted);">${unit}</span>` : ""}</div>
-          <div class="stat-box-sub">${t("sensors.unit")}: ${unit}</div>
+      <div id="sensor-banners">
+        ${isStale ? `<div class="notice-bar" role="status">${t("dashboard.staleBanner", { t: formatExactTime(live.lastUpdatedAt) })}</div>` : ""}
+        ${isSim ? `<div class="notice-bar" role="status">${t("dashboard.simBanner")}</div>` : ""}
+      </div>
+
+      <div class="toolbar-row">
+        <div class="segmented" role="tablist">
+          <button type="button" class="${type === "temperature" ? "active" : ""}" data-sensor-tab="temperature">${t("sensors.tabTemp")}</button>
+          <button type="button" class="${type === "humidity" ? "active" : ""}" data-sensor-tab="humidity">${t("sensors.tabHum")}</button>
+          <button type="button" class="${type === "moisture" ? "active" : ""}" data-sensor-tab="moisture">${t("sensors.tabMoist")}</button>
         </div>
-        <div class="stat-box">
-          <div class="stat-box-label">${t("sensors.min")}</div>
-          <div id="sensor-min-val" class="stat-box-value tabular">${minVal}</div>
+        <span id="sensor-status-badge" class="badge ${statusCls}">${statusText}</span>
+      </div>
+
+      <div class="card">
+        <div class="stat-grid-4">
+          <div class="stat-box">
+            <div class="stat-box-label">${t("sensors.current")}</div>
+            <div id="sensor-current-val" class="stat-box-value tabular">${currentVal}${currentVal !== "—" ? ` <span style="font-size:16px;color:var(--ink-muted);">${unit}</span>` : ""}</div>
+            <div class="stat-box-sub">${t("sensors.unit")}: ${unit}</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-box-label">${t("sensors.min")}</div>
+            <div id="sensor-min-val" class="stat-box-value tabular">${minVal}</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-box-label">${t("sensors.max")}</div>
+            <div id="sensor-max-val" class="stat-box-value tabular">${maxVal}</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-box-label">${extraLabel}</div>
+            <div id="sensor-extra-val" class="stat-box-value tabular">${extraVal}</div>
+          </div>
         </div>
-        <div class="stat-box">
-          <div class="stat-box-label">${t("sensors.max")}</div>
-          <div id="sensor-max-val" class="stat-box-value tabular">${maxVal}</div>
+
+        <div class="pref-hint" style="margin-bottom:14px;">
+          <strong>${t("sensors.lastUpdated")}:</strong> <span id="sensor-last-updated">${formatExactTime(live?.lastUpdatedAt)}</span>
         </div>
-        ${extraHtml}
-      </div>
 
-      <div class="pref-hint" style="margin-bottom:14px;">
-        <strong>${t("sensors.lastUpdated")}:</strong> ${formatExactTime(live?.lastUpdatedAt)}
+        <h2 class="card-title">${t("sensors.trendTitle")}</h2>
+        <div id="sensor-detail-chart-host">
+          <div class="empty-state" style="margin-top:12px;"><div class="empty-state-title">${t("common.loading")}</div></div>
+        </div>
       </div>
+    `;
 
-      <h2 class="card-title">${t("sensors.trendTitle")}</h2>
-      <div id="sensor-detail-chart-host">
-        <div class="empty-state" style="margin-top:12px;"><div class="empty-state-title">${t("common.loading")}</div></div>
-      </div>
-    </div>
-  `;
-
-  root.querySelectorAll("[data-sensor-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      window.location.hash = `#/sensors/${btn.getAttribute("data-sensor-tab")}`;
+    root.querySelectorAll("[data-sensor-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = `#/sensors/${btn.getAttribute("data-sensor-tab")}`;
+        if (onNavigate) onNavigate(target);
+        else window.location.hash = target;
+      });
     });
-  });
+  } else {
+    const banners = root.querySelector("#sensor-banners");
+    if (banners) {
+      banners.innerHTML = `${isStale ? `<div class="notice-bar" role="status">${t("dashboard.staleBanner", { t: formatExactTime(live.lastUpdatedAt) })}</div>` : ""}${isSim ? `<div class="notice-bar" role="status">${t("dashboard.simBanner")}</div>` : ""}`;
+    }
+    const badge = root.querySelector("#sensor-status-badge");
+    if (badge) { badge.className = `badge ${statusCls}`; badge.textContent = statusText; }
+    const curEl = root.querySelector("#sensor-current-val");
+    if (curEl) curEl.innerHTML = `${currentVal}${currentVal !== "—" ? ` <span style="font-size:16px;color:var(--ink-muted);">${unit}</span>` : ""}`;
+    const extraEl = root.querySelector("#sensor-extra-val");
+    if (extraEl) extraEl.textContent = extraVal;
+    const updEl = root.querySelector("#sensor-last-updated");
+    if (updEl) updEl.textContent = formatExactTime(live?.lastUpdatedAt);
+  }
 
   const histRes = await api.history("24h");
   if (isStaleRender && isStaleRender()) return;
@@ -157,18 +180,26 @@ export async function renderSensorDetailPage(root, ctx, sensorType = "temperatur
         ? points.some((p) => p.inRh !== null || p.outRh !== null)
         : points.some((p) => p.foam !== null);
 
+  destroyAllCharts();
   if (!hasValidPoint) {
     host.innerHTML = `
       <div class="empty-state" style="margin-top:12px;">
         <div class="empty-state-title">${t("analytics.emptyTitle")}</div>
         <div class="empty-state-desc">${t("analytics.emptyDesc")}</div>
+        <button type="button" class="btn-primary" style="margin-top:8px;" data-load-sample>${t("analytics.loadSampleBtn")}</button>
       </div>
     `;
+    const btn = host.querySelector("[data-load-sample]");
+    if (btn && onLoadSample) {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        await onLoadSample();
+      });
+    }
     return;
   }
 
   host.innerHTML = `<div class="chart-box"><canvas id="sensor-detail-canvas"></canvas></div>`;
-  destroyAllCharts();
   const canvas = host.querySelector("#sensor-detail-canvas");
 
   if (type === "temperature") {

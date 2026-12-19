@@ -1,6 +1,6 @@
 import { api, clearAuth, getStoredBootId, getToken, saveAuth } from "./api.js";
 import { formatRelativeTime, getLang, setLang, t } from "./i18n.js";
-import { renderSidebar } from "./components/sidebar.js";
+import { hideSidebarTooltip, renderSidebar } from "./components/sidebar.js";
 import { getThemeIcon, renderHeader, updateHeaderStatus } from "./components/header.js";
 import { destroyAllCharts } from "./components/charts.js";
 import { renderDashboardPage } from "./pages/dashboard.js";
@@ -33,6 +33,8 @@ let rateTimer = null;
 let pollTimer = null;
 let lastPinSource = "default";
 let renderSeq = 0;
+let lastNavHash = "";
+let lastNavAt = 0;
 
 const lockEl = document.getElementById("lock-screen");
 const appShellEl = document.getElementById("app-shell");
@@ -165,6 +167,26 @@ function showEspInfoToast() {
   toast(t("status.espToast", { s: stLabel, t: timeStr }));
 }
 
+function normalizeHash(targetHash) {
+  const raw = String(targetHash || "#/dashboard").trim();
+  if (!raw || raw === "#" || raw === "#/") return "#/dashboard";
+  if (raw.startsWith("#/")) return raw;
+  if (raw.startsWith("#")) return `#/${raw.slice(1).replace(/^\/+/, "")}`;
+  return `#/${raw.replace(/^\/+/, "")}`;
+}
+
+function navigate(targetHash) {
+  const normalized = normalizeHash(targetHash);
+  hideSidebarTooltip();
+  setMobileDrawer(false);
+  if (window.location.hash !== normalized) {
+    window.location.hash = normalized;
+  }
+  lastNavHash = normalized;
+  lastNavAt = Date.now();
+  renderCurrentRoute({ refreshChrome: true, silent: false });
+}
+
 function renderChrome(route) {
   appShellEl.classList.toggle("sidebar-collapsed", sidebarCollapsed);
   renderSidebar(sidebarEl, {
@@ -176,6 +198,7 @@ function renderChrome(route) {
       renderChrome(parseRoute());
     },
     onCloseMobile: () => setMobileDrawer(false),
+    onNavigate: navigate,
   });
 
   renderHeader(headerEl, {
@@ -188,30 +211,32 @@ function renderChrome(route) {
     onToggleLang() {
       setLang(getLang() === "en" ? "ne" : "en");
       applyStaticLockTranslations();
-      renderCurrentRoute();
+      renderCurrentRoute({ refreshChrome: true, silent: false });
     },
     onToggleTheme() {
       applyTheme(theme === "dark" ? "light" : "dark");
-      renderCurrentRoute();
+      renderCurrentRoute({ refreshChrome: true, silent: false });
     },
   });
 }
 
-function buildPageContext(seq) {
+function buildPageContext(seq, silent = false) {
   return {
     live: currentLive,
     espStatus,
     theme,
     pollSec,
+    silent,
     isStaleRender: () => seq !== renderSeq,
+    onNavigate: navigate,
     onSetLang(next) {
       setLang(next);
       applyStaticLockTranslations();
-      renderCurrentRoute();
+      renderCurrentRoute({ refreshChrome: true, silent: false });
     },
     onSetTheme(next) {
       applyTheme(next);
-      renderCurrentRoute();
+      renderCurrentRoute({ refreshChrome: true, silent: false });
     },
     onSetPollSec(sec) {
       pollSec = sec;
@@ -221,16 +246,25 @@ function buildPageContext(seq) {
     onLogout: handleLogout,
     onToast: toast,
     onRefreshLive: () => fetchLiveAndRender({ forceRender: true }),
+    async onLoadSample() {
+      const res = await api.loadSimulatedSample();
+      if (res.ok) {
+        toast(t("analytics.loadSampleDone"));
+        await fetchLiveAndRender({ forceRender: true });
+      } else {
+        toast(res.data?.message || t("analytics.loadSampleErr"), true);
+      }
+    },
   };
 }
 
-function renderCurrentRoute() {
+function renderCurrentRoute({ refreshChrome = true, silent = false } = {}) {
   if (appShellEl.classList.contains("hidden")) return;
   const route = parseRoute();
   const seq = ++renderSeq;
-  destroyAllCharts();
-  renderChrome(route);
-  const ctx = buildPageContext(seq);
+  if (!silent) destroyAllCharts();
+  if (refreshChrome) renderChrome(route);
+  const ctx = buildPageContext(seq, silent);
 
   switch (route.page) {
     case "dashboard":
@@ -280,7 +314,7 @@ async function fetchLiveAndRender({ forceRender = false } = {}) {
     updateLockStatusRow();
     const route = parseRoute();
     if ((forceRender || changed) && route.page === "dashboard") {
-      renderCurrentRoute();
+      renderCurrentRoute({ refreshChrome: forceRender, silent: !forceRender });
     }
     return;
   }
@@ -297,9 +331,9 @@ async function fetchLiveAndRender({ forceRender = false } = {}) {
 
   const route = parseRoute();
   if (forceRender) {
-    renderCurrentRoute();
+    renderCurrentRoute({ refreshChrome: true, silent: false });
   } else if (changed && LIVE_PAGES.has(route.page)) {
-    renderCurrentRoute();
+    renderCurrentRoute({ refreshChrome: false, silent: true });
   }
 }
 
@@ -426,9 +460,18 @@ async function handleLogout() {
 
 // Event bindings
 backdropEl.addEventListener("click", () => setMobileDrawer(false));
+pageRootEl.addEventListener("click", (e) => {
+  const link = e.target.closest('a[href^="#/"]');
+  if (!link) return;
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  navigate(link.getAttribute("href"));
+});
 window.addEventListener("hashchange", () => {
+  if (window.location.hash === lastNavHash && Date.now() - lastNavAt < 150) return;
+  hideSidebarTooltip();
   setMobileDrawer(false);
-  renderCurrentRoute();
+  renderCurrentRoute({ refreshChrome: true, silent: false });
 });
 
 lockEl.querySelectorAll(".keypad button").forEach((btn) => {

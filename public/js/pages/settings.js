@@ -2,7 +2,7 @@ import { api } from "../api.js";
 import { getLang, t } from "../i18n.js";
 
 export async function renderSettingsPage(root, ctx) {
-  const { theme, pollSec, live, onSetLang, onSetTheme, onSetPollSec, onLogout, onToast, onRefreshLive } = ctx;
+  const { theme, pollSec, live, onSetLang, onSetTheme, onSetPollSec, onLogout, onToast, onRefreshLive, onLoadSample } = ctx;
   const s = live?.settings || {
     tempHighC: 28,
     humidityMinPct: 40,
@@ -105,7 +105,15 @@ export async function renderSettingsPage(root, ctx) {
             <button type="button" id="btn-clear-sim" class="btn-danger">${t("settings.clearSimBtn")}</button>
           </div>
         `
-          : ""
+          : `
+          <div class="pref-row">
+            <div>
+              <div class="pref-label">${t("settings.loadSampleLabel")}</div>
+              <div class="pref-hint">${t("settings.loadSampleHint")}</div>
+            </div>
+            <button type="button" id="btn-load-sample" class="btn-soft">${t("settings.loadSampleBtn")}</button>
+          </div>
+        `
       }
 
       <div class="pref-row">
@@ -182,6 +190,14 @@ export async function renderSettingsPage(root, ctx) {
         onToast(t("settings.clearSimDone"));
         await onRefreshLive();
       }
+    });
+  }
+
+  const loadSampleBtn = root.querySelector("#btn-load-sample");
+  if (loadSampleBtn && onLoadSample) {
+    loadSampleBtn.addEventListener("click", async () => {
+      loadSampleBtn.disabled = true;
+      await onLoadSample();
     });
   }
 

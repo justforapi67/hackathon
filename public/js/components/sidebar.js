@@ -48,7 +48,27 @@ const GROUPS = [
   },
 ];
 
-export function renderSidebar(container, { activeRoute, collapsed, onToggleCollapse, onCloseMobile }) {
+function getFloatingTooltip() {
+  let el = document.getElementById("sidebar-floating-tooltip");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "sidebar-floating-tooltip";
+    el.className = "sidebar-floating-tooltip hidden";
+    el.setAttribute("role", "tooltip");
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+export function hideSidebarTooltip() {
+  const el = document.getElementById("sidebar-floating-tooltip");
+  if (el) el.classList.add("hidden");
+}
+
+export function renderSidebar(
+  container,
+  { activeRoute, collapsed, onToggleCollapse, onCloseMobile, onNavigate }
+) {
   const navHtml = GROUPS.map(
     (g) => `
       <div class="nav-group">
@@ -66,6 +86,7 @@ export function renderSidebar(container, { activeRoute, collapsed, onToggleColla
                   class="nav-item${isActive ? " active" : ""}"
                   data-nav-id="${item.id}"
                   data-tooltip="${labelText}"
+                  title="${labelText}"
                   aria-label="${labelText}"
                   ${isActive ? 'aria-current="page"' : ""}
                 >
@@ -100,16 +121,65 @@ export function renderSidebar(container, { activeRoute, collapsed, onToggleColla
       >
         ${collapsed ? ICONS.expand : ICONS.collapse}
       </button>
+      <button
+        type="button"
+        id="sidebar-close-btn"
+        class="sidebar-close-btn"
+        aria-label="${t("nav.closeMenu")}"
+      >
+        ✕
+      </button>
     </div>
     <nav class="sidebar-nav">${navHtml}</nav>
   `;
 
+  hideSidebarTooltip();
+
   const collapseBtn = container.querySelector("#sidebar-collapse-btn");
-  if (collapseBtn) collapseBtn.addEventListener("click", onToggleCollapse);
+  if (collapseBtn) collapseBtn.addEventListener("click", () => {
+    hideSidebarTooltip();
+    onToggleCollapse();
+  });
+
+  const closeBtn = container.querySelector("#sidebar-close-btn");
+  if (closeBtn) closeBtn.addEventListener("click", () => {
+    hideSidebarTooltip();
+    onCloseMobile();
+  });
+
+  if (!container.dataset.scrollTipBound) {
+    container.addEventListener("scroll", hideSidebarTooltip, { passive: true });
+    container.dataset.scrollTipBound = "1";
+  }
+
+  const tip = getFloatingTooltip();
 
   container.querySelectorAll(".nav-item, .sidebar-brand").forEach((link) => {
-    link.addEventListener("click", () => {
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      hideSidebarTooltip();
       onCloseMobile();
+      const target = link.getAttribute("href") || "#/dashboard";
+      if (onNavigate) onNavigate(target);
+      else window.location.hash = target;
     });
+
+    if (link.classList.contains("nav-item")) {
+      const showTip = () => {
+        if (!collapsed) return;
+        const shell = container.closest(".app-shell");
+        if (!shell || !shell.classList.contains("sidebar-collapsed")) return;
+        if (window.innerWidth <= 960) return;
+        const rect = link.getBoundingClientRect();
+        tip.textContent = link.getAttribute("data-tooltip") || "";
+        tip.style.left = `${Math.round(rect.right + 10)}px`;
+        tip.style.top = `${Math.round(rect.top + rect.height / 2)}px`;
+        tip.classList.remove("hidden");
+      };
+      link.addEventListener("mouseenter", showTip);
+      link.addEventListener("focus", showTip);
+      link.addEventListener("mouseleave", hideSidebarTooltip);
+      link.addEventListener("blur", hideSidebarTooltip);
+    }
   });
 }

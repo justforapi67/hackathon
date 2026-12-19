@@ -238,6 +238,86 @@ export function createApiRouter() {
     });
   });
 
+  router.post("/data/simulate-sample", requireAuth, (_req, res) => {
+    const now = Date.now();
+    const stepMs = 15 * 60 * 1000;
+    const total = 24;
+    let inserted = 0;
+    let lastReading = null;
+
+    for (let i = 0; i < total; i++) {
+      const ts = now - (total - 1 - i) * stepMs;
+      const outT = Number((29.0 + 1.5 * Math.sin((i / (total - 1)) * Math.PI * 1.4 - 0.5)).toFixed(1));
+      const drop = Number((4.5 + 1.3 * Math.sin((i / (total - 1)) * Math.PI * 0.9)).toFixed(1));
+      const inT = Number((outT - drop).toFixed(1));
+      const outRh = Math.round(60 + 5 * Math.cos((i / (total - 1)) * Math.PI * 1.3));
+      const inRh = Math.round(70 + 4 * Math.sin((i / (total - 1)) * Math.PI * 1.1));
+      const foam = Math.round(Math.max(54, Math.min(82, 68 + 14 * Math.sin((i / (total - 1)) * Math.PI * 1.6 - 0.4))));
+      const foamRawAdc = Math.round(3250 - ((3250 - 1250) * foam) / 100);
+
+      const parsed = validateIngestPayload(
+        {
+          deviceId: "CHISYAN-SIM-UI",
+          bootId: "simui01",
+          fwVersion: "2.0.0-sim",
+          source: "simulated",
+          recordedAt: ts,
+          uptimeSec: i * 900,
+          mode: "AUTO",
+          sensors: {
+            insideTempC: inT,
+            insideHumidity: inRh,
+            outsideTempC: outT,
+            outsideHumidity: outRh,
+            insideFault: false,
+            outsideFault: false,
+            foamMoisturePct: foam,
+            foamRawAdc,
+          },
+          actuators: {
+            pumpOn: foam < 58,
+            pumpState: foam < 58 ? "PUMPING" : "IDLE",
+            mistOn: outRh < 86,
+            mistState: outRh < 86 ? "DUTY_ON" : "RH_PAUSED",
+            buzzerMuted: false,
+          },
+          alerts: { tankEmptyLockout: false },
+          leds: { green: "SOLID", yellow: "SOLID", red: "OFF" },
+          lcd: {
+            screen: "A",
+            line1: `In:${Math.round(inT)}C Out:${Math.round(outT)}C`,
+            line2: `Drop:${Math.round(drop)}C RH:${inRh}%`,
+          },
+        },
+        ts
+      );
+
+      if (parsed.ok) {
+        if (!isDuplicateReading(parsed.reading)) {
+          insertReading(parsed.reading);
+          inserted++;
+        }
+        lastReading = parsed.reading;
+      }
+    }
+
+    const prev = getDeviceState();
+    upsertDeviceState({
+      deviceId: "CHISYAN-SIM-UI",
+      bootId: prev.bootId || "simui01",
+      pin: prev.pin,
+      fwVersion: prev.fwVersion || "2.0.0-sim",
+      lastSeenAt: now,
+      source: "simulated",
+    });
+
+    if (lastReading) {
+      recordAlertTransitions(lastReading, getSettings(), now);
+    }
+
+    res.json({ ok: true, inserted, counts: getReadingCounts() });
+  });
+
   router.delete("/data/simulated", requireAuth, (_req, res) => {
     const result = clearSimulatedData();
     resetAlertTransitionCache();

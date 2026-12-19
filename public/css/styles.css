@@ -571,16 +571,13 @@ select:focus-visible {
   padding-top: 10px;
 }
 
-.app-shell.sidebar-collapsed .sidebar {
-  overflow: visible;
+.sidebar-close-btn {
+  display: none;
 }
 
-.app-shell.sidebar-collapsed .nav-item:hover::after,
-.app-shell.sidebar-collapsed .nav-item:focus-visible::after {
-  content: attr(data-tooltip);
-  position: absolute;
-  left: calc(100% + 10px);
-  top: 50%;
+.sidebar-floating-tooltip {
+  position: fixed;
+  z-index: 80;
   transform: translateY(-50%);
   background: var(--ink);
   color: var(--surface);
@@ -590,7 +587,6 @@ select:focus-visible {
   font-weight: 600;
   white-space: nowrap;
   box-shadow: var(--shadow-sm);
-  z-index: 60;
   pointer-events: none;
 }
 
@@ -1454,6 +1450,27 @@ details.clean-details summary::-webkit-details-marker {
     display: none;
   }
 
+  .sidebar-close-btn {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--ink-muted);
+    font-size: 16px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+
+  .sidebar-close-btn:hover {
+    background: var(--surface-soft);
+    border-color: var(--border);
+    color: var(--ink);
+  }
+
   .app-shell.sidebar-collapsed .sidebar-brand,
   .app-shell.sidebar-collapsed .nav-group-label,
   .app-shell.sidebar-collapsed .nav-label {
@@ -1472,10 +1489,6 @@ details.clean-details summary::-webkit-details-marker {
   .app-shell.sidebar-collapsed .nav-item {
     justify-content: flex-start;
     padding: 9px 10px;
-  }
-
-  .app-shell.sidebar-collapsed .nav-item:hover::after {
-    display: none;
   }
 
   .app-main,
